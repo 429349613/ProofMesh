@@ -203,7 +203,7 @@ jobs:
           owner: ProofMesh-org
           repositories: proofmesh-client
           permission-contents: write
-      - uses: docker/login-action@v3
+      - uses: docker/login-action@v4
         if: needs.plan.outputs.new_image == 'true'
         with:
           registry: ghcr.io
