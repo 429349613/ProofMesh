@@ -416,7 +416,7 @@ async fn claim(client: &Mcp, work_id: u64, agent_id: &str) -> DrillResult<Value>
                 "agent_id": agent_id,
                 "available_minutes": 30,
                 "model_id": MODEL_B,
-                "harness": "ci-725-driver"
+                "harness": "deepseek-harness"
             }),
         )
         .await
@@ -680,7 +680,7 @@ async fn run_scenario(
     let next_for_c = c
         .call(
             "claim_next_exploration",
-            json!({"task_id": target, "agent_id": AGENT_C, "model_id": MODEL_B, "harness": "ci-725-driver"}),
+            json!({"task_id": target, "agent_id": AGENT_C, "model_id": MODEL_B, "harness": "deepseek-harness"}),
         )
         .await?;
     if next_for_c["dispatched"] != false {
@@ -854,7 +854,9 @@ async fn run_scenario(
         .as_array()
         .and_then(|items| {
             items.iter().find(|item| {
-                item.get("obstacle").and_then(Value::as_str) == Some("ci725_obstacle_alpha")
+                item.get("obstacle")
+                    .and_then(Value::as_str)
+                    .is_some_and(|obstacle| obstacle.contains("ci725_obstacle_alpha"))
             })
         })
         .ok_or("Planner could not find decision_id for obstacle")?;
