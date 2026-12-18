@@ -823,10 +823,10 @@ async fn run_scenario(
     // 5. Blocked + independent obstacle -> Planner resolves by decision_id ->
     // holder reads the resolution back from the service.
     let blocked = publish(
-        b,
-        work_b,
-        "agent_b",
-        epoch_b,
+        a,
+        work_a,
+        "agent_a",
+        epoch_a,
         "blocked",
         "CI725 blocked: need a planner decision on the synthetic obstacle",
         None,
@@ -862,12 +862,12 @@ async fn run_scenario(
             }),
         )
         .await?;
-    let readback = work_events(b, work_b, 0).await?;
+    let readback = work_events(a, work_a, 0).await?;
     let results = readback["results"].as_array().cloned().unwrap_or_default();
     let decision_readback = results
         .iter()
         .find(|item| item["decision_id"].as_u64() == Some(decision_id))
-        .ok_or("B could not read the decision result back")?;
+        .ok_or("A could not read the decision result back")?;
     if !decision_readback["resolution"]
         .as_str()
         .is_some_and(|text| text.contains("continue deterministic context review"))
@@ -878,7 +878,7 @@ async fn run_scenario(
         return Err("decision resolved_by mismatch".into());
     }
     trace.record(
-        "prover-b",
+        "prover-a",
         "decision_readback",
         json!({
             "blocked_event": blocked_event,
