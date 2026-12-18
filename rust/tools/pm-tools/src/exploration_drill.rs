@@ -34,6 +34,8 @@ const PROJECT_ID: &str = "parity-725";
 const PROJECT_VERSION: &str = "ci-725-v1";
 const TARGET_TASK: &str = "ci725_target";
 const BOUNDARY_TASK: &str = "ci725_boundary";
+const TARGET_ROOT: &str = "root_target";
+const BOUNDARY_ROOT: &str = "root_boundary";
 
 pub struct DrillOptions {
     pub pm_host: PathBuf,
@@ -598,7 +600,7 @@ async fn run_scenario(
             "delegate_exploration",
             json!({
                 "task_id": target,
-                "node_id": "root",
+                "node_id": TARGET_ROOT,
                 "agent_id": "planner_ci",
                 "directions": [
                     "Direction A: inspect the synthetic target template and enumerate missing facts",
@@ -625,7 +627,7 @@ async fn run_scenario(
             "delegate_exploration",
             json!({
                 "task_id": boundary,
-                "node_id": "root",
+                "node_id": BOUNDARY_ROOT,
                 "agent_id": "planner_ci",
                 "directions": ["Boundary direction: must remain outside target project"],
                 "available_minutes": 30
@@ -640,8 +642,8 @@ async fn run_scenario(
     let order_a = order_by_id(&orders, work_a).ok_or("work A not listed")?;
     let order_b = order_by_id(&orders, work_b).ok_or("work B not listed")?;
     if order_a["version"] != order_b["version"]
-        || order_a["node_id"] != "root"
-        || order_b["node_id"] != "root"
+        || order_a["node_id"] != TARGET_ROOT
+        || order_b["node_id"] != TARGET_ROOT
     {
         return Err("delegated works do not share target node/version".into());
     }
@@ -653,7 +655,7 @@ async fn run_scenario(
             "work_a": work_a,
             "work_b": work_b,
             "boundary_work": work_boundary,
-            "shared_node": "root",
+        "shared_node": TARGET_ROOT,
             "shared_version": order_a["version"],
             "direction_a": order_a["direction"],
             "direction_b": order_b["direction"],
@@ -1587,8 +1589,8 @@ async fn run_with_hosts(
 
     let legacy = Mcp::new(python_base.to_string(), planner_token.to_string(), "compat")?;
     for (task_id, module, root) in [
-        (TARGET_TASK, "Conjectures.Ci725.Target", "root"),
-        (BOUNDARY_TASK, "Conjectures.Ci725.Boundary", "root"),
+        (TARGET_TASK, "Conjectures.Ci725.Target", TARGET_ROOT),
+        (BOUNDARY_TASK, "Conjectures.Ci725.Boundary", BOUNDARY_ROOT),
     ] {
         let (status, body) = legacy
             .post_json(
