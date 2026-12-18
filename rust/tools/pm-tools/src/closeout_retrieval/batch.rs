@@ -385,7 +385,7 @@ fn assess(e: &Value, t: &Target) -> (Value, Vec<&'static str>) {
         .filter(|s| !s.is_empty())
         .collect();
     let raw_clauses: Vec<&str> = prose
-        .split(|c: char| matches!(c, ',' | ';' | '.' | '!' | '?' | '\n' | '\r'))
+        .split([',', ';', '.', '!', '?', '\n', '\r'])
         .collect();
     let word_clauses: Vec<Vec<&str>> = raw_clauses
         .iter()
