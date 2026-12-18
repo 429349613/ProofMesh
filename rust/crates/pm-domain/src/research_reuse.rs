@@ -130,11 +130,12 @@ fn valid_route(route: &ResearchRouteToolUse) -> bool {
         && nonempty(&route.evidence_ref)
 }
 
-fn sorted_unique<'a>(items: impl IntoIterator<Item = &'a String>) -> Vec<String> {
+fn sorted_unique<'a>(items: impl IntoIterator<Item = &'a str>) -> Vec<String> {
     items
         .into_iter()
-        .filter(|item| nonempty(item.as_str()))
-        .cloned()
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(str::to_owned)
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect()
@@ -144,14 +145,15 @@ fn matched_scopes(route: &ResearchRouteToolUse, event: &ToolkitChangeEvent) -> V
     let affected = event
         .affected_scopes
         .iter()
-        .filter(|scope| nonempty(scope.as_str()))
-        .cloned()
-        .collect::<BTreeSet<String>>();
+        .map(|scope| scope.trim())
+        .filter(|scope| !scope.is_empty())
+        .collect::<BTreeSet<&str>>();
     sorted_unique(
         route
             .scopes
             .iter()
-            .filter(|scope| affected.contains(scope.as_str())),
+            .map(String::as_str)
+            .filter(|scope| affected.contains(scope.trim())),
     )
 }
 
@@ -162,9 +164,9 @@ fn matched_declarations(
     let changed = event
         .changed_declarations
         .iter()
-        .filter(|declaration| nonempty(declaration.as_str()))
-        .cloned()
-        .collect::<BTreeSet<String>>();
+        .map(|declaration| declaration.trim())
+        .filter(|declaration| !declaration.is_empty())
+        .collect::<BTreeSet<&str>>();
     if changed.is_empty() {
         return Some(Vec::new());
     }
@@ -172,7 +174,8 @@ fn matched_declarations(
         route
             .declarations
             .iter()
-            .filter(|declaration| changed.contains(declaration.as_str())),
+            .map(String::as_str)
+            .filter(|declaration| changed.contains(declaration.trim())),
     );
     (!matched.is_empty()).then_some(matched)
 }
@@ -185,13 +188,56 @@ fn suggestion_id(event_id: &str) -> String {
     format!("{:x}", digest.finalize())
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 struct E4KitEntry {
     fingerprint: String,
     entry_id: String,
     module: String,
-    scopes: Vec<String>,
-    symbols: Vec<String>,
+    scopes: BTreeSet<String>,
+    symbols: BTreeSet<String>,
+}
+
+fn e4_verify_snapshot_hash(snapshot: &Value) -> Result<(), String> {
+    let Some(obj) = snapshot.as_object() else {
+        return Err("E4 snapshot must be a JSON object".to_string());
+    };
+    let Some(claimed) = obj.get("index_sha256") else {
+        return Ok(());
+    };
+    let claimed_str = claimed
+        .as_str()
+        .ok_or_else(|| "E4 snapshot index_sha256 must be a string".to_string())?;
+    let mut without = obj.clone();
+    without.remove("index_sha256");
+    let expected = format!(
+        "{:x}",
+        Sha256::digest(Value::Object(without).to_string().as_bytes())
+    );
+    if claimed_str != expected {
+        return Err("E4 snapshot index_sha256 mismatch".to_string());
+    }
+    Ok(())
+}
+
+fn e4_source_is_complete(source: &Value) -> bool {
+    if source.get("state").and_then(Value::as_str) != Some("complete") {
+        return false;
+    }
+    if source.get("sample").and_then(Value::as_bool) != Some(false) {
+        return false;
+    }
+    if source.get("subset").and_then(Value::as_bool) == Some(true) {
+        return false;
+    }
+    let Some(entries) = source.get("entries").and_then(Value::as_object) else {
+        return false;
+    };
+    if let Some(orig) = source.get("original_entry_count").and_then(Value::as_u64) {
+        if orig > entries.len() as u64 {
+            return false;
+        }
+    }
+    true
 }
 
 fn e4_source<'a>(snapshot: &'a Value, source: &str) -> Result<Option<&'a Value>, String> {
@@ -210,13 +256,14 @@ fn e4_entry_keys(source: &Value) -> Result<BTreeSet<String>, String> {
     Ok(entries.keys().cloned().collect())
 }
 
-fn e4_string_list(value: Option<&Value>) -> Vec<String> {
+fn e4_string_set(value: Option<&Value>) -> BTreeSet<String> {
     value
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
-        .filter(|item| nonempty(item))
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
         .map(str::to_owned)
         .collect()
 }
@@ -251,24 +298,30 @@ fn e4_kit_entry(snapshot: &Value, source: &Value, key: &str) -> Result<Option<E4
     if body.get("kind").and_then(Value::as_str) != Some("kit") {
         return Ok(None);
     }
-    let module = body
+    let Some(module) = body
         .get("import")
         .and_then(Value::as_str)
-        .filter(|value| nonempty(value))
-        .ok_or_else(|| format!("E4 kit entry {key} has no import"))?
-        .to_owned();
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return Ok(None);
+    };
     let entry_id = ["id", "qualified_name", "decl_name"]
         .iter()
-        .find_map(|field| body.get(*field).and_then(Value::as_str))
-        .filter(|value| nonempty(value))
+        .find_map(|field| {
+            body.get(*field)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+        })
         .unwrap_or(key)
         .to_owned();
     Ok(Some(E4KitEntry {
         fingerprint: fingerprint.to_owned(),
         entry_id,
-        module,
-        scopes: e4_string_list(body.get("applicable_shift_regimes")),
-        symbols: e4_string_list(body.get("symbols")),
+        module: module.to_owned(),
+        scopes: e4_string_set(body.get("applicable_shift_regimes")),
+        symbols: e4_string_set(body.get("symbols")),
     }))
 }
 
@@ -309,23 +362,53 @@ pub fn toolkit_changes_from_e4_snapshots(
     next: &Value,
     source_name: &str,
 ) -> Result<Vec<ToolkitChangeEvent>, String> {
+    toolkit_changes_from_e4_snapshot_history(&[previous], next, source_name)
+}
+
+/// Project the latest transition, also covering routes pinned to earlier
+/// source revisions that contain the same entry. Supply the retained snapshots
+/// oldest first, ending immediately before `next`. A changed, missing, or
+/// non-complete (`sample`/`unavailable`) entry ends the contiguous history for
+/// that entry so degraded snapshots are never mistaken for retractions.
+pub fn toolkit_changes_from_e4_snapshot_history(
+    history: &[&Value],
+    next: &Value,
+    source_name: &str,
+) -> Result<Vec<ToolkitChangeEvent>, String> {
     if !nonempty(source_name) {
         return Err("source name is required".into());
     }
+    let Some((&previous, earlier)) = history.split_last() else {
+        return Ok(Vec::new());
+    };
+    e4_verify_snapshot_hash(previous)?;
+    e4_verify_snapshot_hash(next)?;
     let Some(previous_source) = e4_source(previous, source_name)? else {
         return Ok(Vec::new());
     };
     let next_source = e4_source(next, source_name)?
         .ok_or_else(|| format!("E4 next snapshot has no source {source_name:?}"))?;
+    if !e4_source_is_complete(previous_source) {
+        return Err(format!(
+            "E4 previous source {source_name:?} is not complete (sample/unavailable/shrunk); refusing to project changes"
+        ));
+    }
+    if !e4_source_is_complete(next_source) {
+        return Err(format!(
+            "E4 next source {source_name:?} is not complete (sample/unavailable/shrunk); refusing to project changes"
+        ));
+    }
     let from_revision = previous_source
         .get("revision")
         .and_then(Value::as_str)
-        .filter(|value| nonempty(value))
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
         .ok_or_else(|| "E4 previous source revision is missing".to_string())?;
     let to_revision = next_source
         .get("revision")
         .and_then(Value::as_str)
-        .filter(|value| nonempty(value))
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
         .ok_or_else(|| "E4 next source revision is missing".to_string())?;
     let keys = e4_entry_keys(previous_source)?
         .union(&e4_entry_keys(next_source)?)
@@ -335,30 +418,28 @@ pub fn toolkit_changes_from_e4_snapshots(
     for key in keys {
         let previous_entry = e4_kit_entry(previous, previous_source, &key)?;
         let next_entry = e4_kit_entry(next, next_source, &key)?;
-        match (previous_entry, next_entry) {
+        let (old, new_fingerprint, event) = match (previous_entry, next_entry) {
             (Some(old), None) => {
+                if from_revision == to_revision {
+                    return Err(format!(
+                        "E4 toolkit entry {key} retracted without advancing its source revision"
+                    ));
+                }
                 let event_id =
                     e4_event_id(source_name, from_revision, None, &old, None, "retracted");
-                events.push(ToolkitChangeEvent {
+                let event = ToolkitChangeEvent {
                     event_id,
-                    entry_id: old.entry_id,
-                    module: old.module,
+                    entry_id: old.entry_id.clone(),
+                    module: old.module.clone(),
                     change: ToolkitChangeKind::Retracted,
                     from_revision: from_revision.to_owned(),
                     to_revision: None,
-                    affected_scopes: old
-                        .scopes
-                        .into_iter()
-                        .collect::<BTreeSet<_>>()
-                        .into_iter()
-                        .collect(),
-                    changed_declarations: old
-                        .symbols
-                        .into_iter()
-                        .collect::<BTreeSet<_>>()
-                        .into_iter()
-                        .collect(),
-                });
+                    affected_scopes: old.scopes.iter().cloned().collect(),
+                    // Module-wide: a retracted kit affects every pinned route,
+                    // including routes with an empty declarations list.
+                    changed_declarations: Vec::new(),
+                };
+                (old, None, event)
             }
             (Some(old), Some(new)) if old.fingerprint != new.fingerprint => {
                 if from_revision == to_revision {
@@ -374,26 +455,68 @@ pub fn toolkit_changes_from_e4_snapshots(
                     Some(&new.fingerprint),
                     "updated",
                 );
-                let mut scopes = old.scopes.into_iter().collect::<BTreeSet<_>>();
-                scopes.extend(new.scopes);
-                let old_symbols = old.symbols.into_iter().collect::<BTreeSet<_>>();
-                let new_symbols = new.symbols.into_iter().collect::<BTreeSet<_>>();
-                events.push(ToolkitChangeEvent {
+                let mut scopes = old.scopes.clone();
+                scopes.extend(new.scopes.iter().cloned());
+                let event = ToolkitChangeEvent {
                     event_id,
-                    entry_id: old.entry_id,
-                    module: old.module,
+                    entry_id: old.entry_id.clone(),
+                    module: old.module.clone(),
                     change: ToolkitChangeKind::Updated,
                     from_revision: from_revision.to_owned(),
                     to_revision: Some(to_revision.to_owned()),
                     affected_scopes: scopes.into_iter().collect(),
-                    changed_declarations: old_symbols
-                        .symmetric_difference(&new_symbols)
+                    changed_declarations: old
+                        .symbols
+                        .symmetric_difference(&new.symbols)
                         .cloned()
                         .collect(),
-                });
+                };
+                (old, Some(new.fingerprint), event)
             }
-            _ => {}
+            _ => continue,
+        };
+        let mut seen = BTreeSet::from([from_revision]);
+        let start = events.len();
+        for &snapshot in earlier.iter().rev() {
+            e4_verify_snapshot_hash(snapshot)?;
+            let Some(source) = e4_source(snapshot, source_name)? else {
+                break;
+            };
+            if !e4_source_is_complete(source) {
+                break;
+            }
+            if e4_kit_entry(snapshot, source, &key)?.as_ref() != Some(&old) {
+                break;
+            }
+            let revision = source
+                .get("revision")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| "E4 historical source revision is missing".to_string())?;
+            if revision == to_revision {
+                return Err("E4 history contains the transition destination revision".into());
+            }
+            if seen.insert(revision) {
+                let mut earlier_event = event.clone();
+                earlier_event.event_id = e4_event_id(
+                    source_name,
+                    revision,
+                    event.to_revision.as_deref(),
+                    &old,
+                    new_fingerprint.as_deref(),
+                    if new_fingerprint.is_some() {
+                        "updated"
+                    } else {
+                        "retracted"
+                    },
+                );
+                earlier_event.from_revision = revision.to_owned();
+                events.push(earlier_event);
+            }
         }
+        events[start..].reverse();
+        events.push(event);
     }
     Ok(events)
 }
@@ -410,13 +533,18 @@ pub fn reactivation_suggestion(
     if !valid_event(event) {
         return None;
     }
-    let mut affected_by_route: BTreeMap<(String, String, i64, String), AffectedResearchRoute> =
-        BTreeMap::new();
+    let mut affected_by_route: BTreeMap<
+        (String, String, i64, String, String),
+        AffectedResearchRoute,
+    > = BTreeMap::new();
+    let ev_entry = event.entry_id.trim();
+    let ev_module = event.module.trim();
+    let ev_from = event.from_revision.trim();
     for route in routes {
         if !valid_route(route)
-            || route.entry_id != event.entry_id
-            || route.module != event.module
-            || route.revision != event.from_revision
+            || route.entry_id.trim() != ev_entry
+            || route.module.trim() != ev_module
+            || route.revision.trim() != ev_from
         {
             continue;
         }
@@ -427,19 +555,21 @@ pub fn reactivation_suggestion(
         let Some(declarations) = matched_declarations(route, event) else {
             continue;
         };
+        let pinned = route.revision.trim().to_owned();
         affected_by_route
             .entry((
-                route.project_id.clone(),
-                route.task_id.clone(),
+                route.project_id.trim().to_owned(),
+                route.task_id.trim().to_owned(),
                 route.target_version,
-                route.route_id.clone(),
+                route.route_id.trim().to_owned(),
+                pinned.clone(),
             ))
             .or_insert_with(|| AffectedResearchRoute {
-                project_id: route.project_id.clone(),
-                task_id: route.task_id.clone(),
+                project_id: route.project_id.trim().to_owned(),
+                task_id: route.task_id.trim().to_owned(),
                 target_version: route.target_version,
-                route_id: route.route_id.clone(),
-                pinned_revision: route.revision.clone(),
+                route_id: route.route_id.trim().to_owned(),
+                pinned_revision: pinned,
                 matched_scopes: scopes,
                 matched_declarations: declarations,
                 evidence_ref: route.evidence_ref.clone(),
@@ -468,14 +598,59 @@ pub fn reactivation_suggestion(
 }
 
 impl ReactivationStore {
-    /// Insert a suggestion unless its stable id is already present.
-    /// Returns true only when a new suggestion was added.
+    /// Insert a suggestion or merge newly discovered affected routes for the
+    /// same `suggestion_id` when event metadata matches (e.g. sharded route
+    /// scans). Returns true when a new suggestion or route was added; ignores
+    /// conflicting metadata without mutating.
     pub fn accept(&mut self, suggestion: ReactivationSuggestion) -> bool {
         let id = suggestion.suggestion_id.clone();
-        if self.suggestions.contains_key(&id) {
+        let Some(existing) = self.suggestions.get_mut(&id) else {
+            self.suggestions.insert(id, suggestion);
+            return true;
+        };
+        if existing.event_id != suggestion.event_id
+            || existing.entry_id != suggestion.entry_id
+            || existing.module != suggestion.module
+            || existing.change != suggestion.change
+            || existing.from_revision != suggestion.from_revision
+            || existing.to_revision != suggestion.to_revision
+        {
             return false;
         }
-        self.suggestions.insert(id, suggestion);
+        let mut by_key: BTreeMap<(String, String, i64, String, String), AffectedResearchRoute> =
+            existing
+                .affected_routes
+                .iter()
+                .cloned()
+                .map(|r| {
+                    (
+                        (
+                            r.project_id.clone(),
+                            r.task_id.clone(),
+                            r.target_version,
+                            r.route_id.clone(),
+                            r.pinned_revision.clone(),
+                        ),
+                        r,
+                    )
+                })
+                .collect();
+        let before = by_key.len();
+        for route in suggestion.affected_routes {
+            by_key
+                .entry((
+                    route.project_id.clone(),
+                    route.task_id.clone(),
+                    route.target_version,
+                    route.route_id.clone(),
+                    route.pinned_revision.clone(),
+                ))
+                .or_insert(route);
+        }
+        if by_key.len() == before {
+            return false;
+        }
+        existing.affected_routes = by_key.into_values().collect();
         true
     }
 

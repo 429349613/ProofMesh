@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Run from the repository root with cached Cargo.lock dependencies.
 set -euo pipefail
-out=${1:-$(mktemp -d /tmp/e4-evidence.XXXXXXXX)}
+out=${1:-$(mktemp -d "${TMPDIR:-/tmp}/e4-evidence.XXXXXXXX")}
 mkdir -p "$out"
 if [[ -n $(ls -A "$out") ]]; then
     echo 'Choose an empty evidence directory' >&2
@@ -38,7 +38,7 @@ for dir in "$out/run" "$out/repeat"; do
     probe --verify-archive "$dir" >"$dir.receipt.json"
     jq -e '.reverification_verdict=="verified" and all(.checks[]; .==true)' "$dir.receipt.json" >/dev/null
     jq -e '.same_round_count==true and .feedback_off.round_count==.feedback_on.round_count and .feedback_off.round_count==2 and .feedback_off.feedback_enabled==false and .feedback_on.feedback_enabled==true and .feedback_off.seed==.feedback_on.seed and .feedback_off.budget==.feedback_on.budget and .candidate_sets_differ==true' "$dir/ablation.json" >/dev/null
-    (cd "$dir" && jq -r '.files|to_entries[]|"\(.value)  \(.key)"' archive_manifest.json | sha256sum --check)
+    (cd "$dir" && jq -r '.files|to_entries[]|"\(.value)  \(.key)"' archive_manifest.json | tr -d '\r' | sha256sum --check)
 done
 diff -r "$out/run" "$out/repeat"
 cp -R "$out/run" "$out/tampered"
@@ -58,7 +58,7 @@ for reason in cancelled timeout budget_exceeded; do
     if [[ "$reason" != cancelled ]]; then
         config="$out/$reason.json"
     fi
-    if probe --archive-dir "$out/$reason" "${options[@]}" >"$out/$reason.manifest.json"; then
+    if probe --archive-dir "$out/$reason" ${options[@]+"${options[@]}"} >"$out/$reason.manifest.json"; then
         exit 1
     fi
     jq -e --arg reason "$reason" '.stop_reason==$reason' "$out/$reason/archive_manifest.json" >/dev/null

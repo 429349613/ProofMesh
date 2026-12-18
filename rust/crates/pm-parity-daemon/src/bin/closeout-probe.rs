@@ -102,7 +102,10 @@ fn feedback_candidate(baseline: &Value, report: &Value, max_n: u32) -> Value {
                 *count += 1;
             }
         }
-        n += 2;
+        let Some(next) = n.checked_add(2) else {
+            break;
+        };
+        n = next;
     }
     let mut candidate = baseline.clone();
     candidate["id"] = json!("goldbach-reflection-feedback-g2");
@@ -119,13 +122,23 @@ fn loop_summary(request: &LoopRequest) -> Result<Value, String> {
     Ok(value)
 }
 
+fn is_e4_invocation() -> bool {
+    let mut it = std::env::args().skip(1);
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--config" | "--verify-archive" | "--archive-dir" | "--holdout" => return true,
+            "--baseline" | "--balanced" | "--out-dir" | "--max-n" | "--max-seconds"
+            | "--cancel-file" | "--code-sha" => {
+                let _ = it.next();
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 fn main() -> ExitCode {
-    if std::env::args().any(|s| {
-        matches!(
-            s.as_str(),
-            "--config" | "--verify-archive" | "--archive-dir"
-        )
-    }) {
+    if is_e4_invocation() {
         return match e4() {
             Ok(v) => {
                 println!("{}", serde_json::to_string_pretty(&v).unwrap());
@@ -191,13 +204,8 @@ fn main() -> ExitCode {
         std::fs::write(out_dir.join("feedback_round2.input.json"), &feedback_bytes)
             .map_err(|e| e.to_string())?;
         let feedback_spec = load_candidate_bytes(&feedback_bytes).map_err(|e| e.to_string())?;
-        let feedback_json = run_probe(
-            &feedback_spec,
-            max_n,
-            DataSplit::Explore,
-            &Deadline::from_secs(max_seconds),
-        )
-        .map_err(|e| e.to_string())?;
+        let feedback_json = run_probe(&feedback_spec, max_n, DataSplit::Explore, &deadline)
+            .map_err(|e| e.to_string())?;
         let feedback_report = lab_json_to_value(&feedback_json);
         std::fs::write(
             out_dir.join("feedback_round2.report.json"),
@@ -216,13 +224,11 @@ fn main() -> ExitCode {
             "feedback_on_report_sha256": feedback_report["report_sha256"],
         });
 
-        // Existing search/gate loop: reflection_default runs 2 rounds. The
-        // first-round failure constraints trigger round-2 expansion candidates;
-        // stopping before the feedback application (rounds=1) is the
-        // feedback-off ablation.
+        // Existing search/gate loop: reflection_default runs 2 rounds. Keep the
+        // same round count and toggle only `feedback_enabled` for the ablation.
         let request_on = LoopRequest::reflection_default();
         let mut request_off = LoopRequest::reflection_default();
-        request_off.rounds = 1;
+        request_off.feedback_enabled = false;
         let loop_on = loop_summary(&request_on)?;
         let loop_off = loop_summary(&request_off)?;
         let loop_on_rounds = loop_on["rounds"].as_array().cloned().unwrap_or_default();
@@ -319,7 +325,13 @@ fn main() -> ExitCode {
                 "{}",
                 serde_json::to_string_pretty(&summary).unwrap_or_else(|_| "{}".into())
             );
-            ExitCode::SUCCESS
+            let ok = summary["baseline"]["calibration_ok"] == true
+                && summary["balanced"]["calibration_ok"] == true;
+            if ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
         }
         Err(error) => {
             eprintln!("closeout-probe: {error}");
@@ -352,17 +364,22 @@ fn e4() -> Result<Value, Box<dyn std::error::Error>> {
     let holdout = Path::new(flags.get("--holdout").ok_or("--holdout required")?);
     let code = match flags.get("--code-sha") {
         Some(v) => v.clone(),
-        None => String::from_utf8(
-            std::process::Command::new("git")
+        None => {
+            let out = std::process::Command::new("git")
                 .args(["rev-parse", "HEAD"])
-                .output()?
-                .stdout,
-        )?
-        .trim()
-        .to_owned(),
+                .output()?;
+            if !out.status.success() {
+                return Err("git rev-parse HEAD failed; pass --code-sha".into());
+            }
+            String::from_utf8(out.stdout)?.trim().to_owned()
+        }
     };
-    if code.len() != 40 || !code.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err("full code SHA required".into());
+    if code.len() != 40
+        || !code
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err("full 40-char lowercase hex code SHA required".into());
     }
     match (flags.get("--archive-dir"), flags.get("--verify-archive")) {
         (Some(dir), None) => archive(

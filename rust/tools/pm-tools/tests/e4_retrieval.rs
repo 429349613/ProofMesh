@@ -117,3 +117,67 @@ fn declaration_cues_and_subset_survive_health_refresh() {
         json!(["conditional_vs_proven"])
     );
 }
+
+#[test]
+fn toolkit_all_finite_proof_statuses_negation_and_unavailable_isolation() {
+    let mut b = batch();
+    b["updates"] = json!([
+        {"source":"toolkit","builtin":"toolkit"},
+        {"source":"toy","state":"complete","revision":"1","entries":[
+            {"id":"num","title":"synthetic check","shift_regime":"all_even_n","quantifier_mode":"pointwise","unconditional":true,"proof_status":"numerical"},
+            {"id":"sor","title":"synthetic sorry","shift_regime":"all_even_n","quantifier_mode":"pointwise","unconditional":true,"has_sorry":true},
+            {"id":"ax","title":"synthetic axiom","shift_regime":"all_even_n","quantifier_mode":"pointwise","unconditional":true,"status":"axiom"},
+            {"id":"op","title":"synthetic open","shift_regime":"all_even_n","quantifier_mode":"pointwise","unconditional":true,"status":"open"},
+            {"id":"unv","title":"synthetic unv","shift_regime":"all_even_n","quantifier_mode":"pointwise","unconditional":true,"verified":false},
+            {"id":"neg","title":"synthetic without assuming GRH and not conditional unfixed_h","shift_regime":"all_even_n","quantifier_mode":"pointwise","unconditional":true,"assumptions":["  unconditional  "]},
+            {"id":"","qualified_name":"fallback.entry","title":"synthetic fallback","shift_regime":"all_finite","quantifier_mode":"pointwise","unconditional":true}
+        ]},
+        {"source":"toy","state":"unavailable","revision":"2","entries":[{"id":"num","deleted":true}]}
+    ]);
+    b["gaps"] = json!([
+        {"gap_id":"tk","query":"ReflectedCorrelationKitCore","sources":["toolkit"],
+         "target_conditions":{"shift_regime":"all_even_n","quantifier_mode":"pointwise","proof_strength":"proven_unconditional"}},
+        {"gap_id":"down","query":"synthetic","sources":["toy"],
+         "target_conditions":{"shift_regime":"all_even_n","quantifier_mode":"pointwise","proof_strength":"proven_unconditional"}}
+    ]);
+    let (r, idx) = run(Ok(Index::default()), b.clone());
+    let tk_hit = &r["gaps"][0]["hits"][0];
+    assert_eq!(tk_hit["actual_conditions"]["shift_regime"], "all_finite");
+    assert_eq!(
+        tk_hit["actual_conditions"]["proof_strength"],
+        "proven_unconditional"
+    );
+    assert!(!tk_hit["reason_codes"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("fixed_shift_vs_all_range")));
+    assert_eq!(r["gaps"][1]["coverage_status"], "unavailable");
+    // Recover toy without re-sending entries; `num` was NOT deleted by the unavailable update.
+    let mut b2 = b;
+    b2["updates"] = json!([{"source":"toy","state":"complete","revision":"3","entries":[]}]);
+    b2["gaps"] = json!([
+        {"gap_id":"up","query":"synthetic","sources":["toy"],
+         "target_conditions":{"shift_regime":"all_even_n","quantifier_mode":"pointwise","proof_strength":"proven_unconditional"}}
+    ]);
+    let (r2, _) = run(reload(idx.as_ref().unwrap()), b2);
+    let hits = r2["gaps"][0]["hits"].as_array().unwrap();
+    let by_id = |k: &str| {
+        hits.iter()
+            .find(|h| h["stable_ref"] == format!("toy:{k}"))
+            .unwrap()
+    };
+    assert_eq!(by_id("num")["reason_codes"], json!(["numerical_not_proof"]));
+    assert_eq!(by_id("sor")["reason_codes"], json!(["contains_sorry"]));
+    assert_eq!(by_id("ax")["reason_codes"], json!(["unverified_statement"]));
+    assert_eq!(by_id("op")["reason_codes"], json!(["unverified_statement"]));
+    assert_eq!(
+        by_id("unv")["reason_codes"],
+        json!(["unverified_statement"])
+    );
+    assert_eq!(by_id("neg")["condition_match"], true);
+    assert_eq!(by_id("fallback.entry")["condition_match"], true);
+    assert_eq!(
+        by_id("fallback.entry")["actual_conditions"]["shift_regime"],
+        "all_finite"
+    );
+}

@@ -36,9 +36,11 @@ impl Row {
 fn key(e: &Value) -> Result<String, String> {
     ["id", "qualified_name", "decl_name"]
         .iter()
-        .find_map(|k| e[k].as_str())
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty())
+        .find_map(|k| {
+            e[k].as_str()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+        })
         .ok_or("entry needs id".into())
 }
 fn split_entry(e: &Value) -> (Row, Value) {
@@ -73,12 +75,23 @@ impl Index {
         let idx: Self =
             serde_json::from_value(json!({"sources":v["sources"],"contents":v["contents"]}))
                 .map_err(|_| bad)?;
+        let live: BTreeSet<&str> = idx
+            .sources
+            .values()
+            .flat_map(|s| s.entries.values().map(|r| r.fingerprint.as_str()))
+            .collect();
         if idx.snapshot() != v
+            || idx.contents.len() != live.len()
+            || idx
+                .contents
+                .values()
+                .any(|body| body.as_object().is_none_or(|m| m.is_empty()))
             || idx.sources.iter().any(|(name, s)| {
                 name.trim().is_empty()
                     || s.revision.trim().is_empty()
                     || !matches!(s.state.as_str(), "complete" | "sample" | "unavailable")
                     || (s.sample && s.state == "complete")
+                    || (!s.sample && s.state == "sample")
                     || s.entries.iter().any(|(k, row)| {
                         row.expand(&idx.contents).is_none_or(|entry| {
                             key(&entry).as_ref() != Ok(k)
@@ -96,6 +109,26 @@ impl Index {
             .as_str()
             .filter(|s| !s.trim().is_empty())
             .ok_or("source required")?;
+        if matches!(
+            u["state"].as_str(),
+            Some("unavailable" | "error" | "role_denied")
+        ) {
+            let rev = ["revision", "pinned_commit", "canonical_sha256"]
+                .iter()
+                .find_map(|k| u[k].as_str().map(str::trim).filter(|s| !s.is_empty()));
+            let src = self.sources.entry(name.into()).or_insert_with(|| Source {
+                revision: rev.unwrap_or("unavailable").into(),
+                state: "unavailable".into(),
+                sample: false,
+                entries: BTreeMap::new(),
+            });
+            if let Some(r) = rev {
+                src.revision = r.into();
+            }
+            src.state = "unavailable".into();
+            // Do not ingest or mutate entries on an unavailable/error update.
+            return Ok(0);
+        }
         let snapshot: Value = match u["builtin"].as_str() {
             Some("main_site") => serde_json::from_str(MAIN_SITE_SNAPSHOT).unwrap(),
             Some("proofmesh") => serde_json::from_str(PROOFMESH_SNAPSHOT).unwrap(),
@@ -105,8 +138,12 @@ impl Index {
         };
         let revision = ["revision", "pinned_commit", "canonical_sha256"]
             .iter()
-            .find_map(|k| snapshot[k].as_str())
-            .filter(|s| !s.trim().is_empty())
+            .find_map(|k| {
+                snapshot[k]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
             .ok_or("revision required")?;
         let rows = snapshot["entries"].as_array().ok_or("entries required")?;
         let sample = !u["builtin"].is_null()
@@ -129,7 +166,6 @@ impl Index {
         src.revision = revision.into();
         src.sample |= sample || matches!(u["state"].as_str(), Some("sample" | "subset"));
         src.state = match u["state"].as_str().unwrap_or(&src.state) {
-            "unavailable" | "error" | "role_denied" => "unavailable",
             "sample" | "subset" => "sample",
             "complete" | "ok" if src.sample => "sample",
             "complete" | "ok" => "complete",
@@ -173,6 +209,8 @@ struct Target {
     proof_strength: String,
     #[serde(default)]
     allowed_assumptions: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bound_kind: Option<String>,
 }
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -191,85 +229,270 @@ pub struct Batch {
     gaps: Vec<Gap>,
 }
 
+fn is_negator(word: &str) -> bool {
+    matches!(
+        word,
+        "without" | "not" | "no" | "never" | "non" | "unconditional" | "excluding" | "independent"
+    )
+}
+
+fn has_phrase(words: &[&str], phrase: &[&str]) -> bool {
+    !phrase.is_empty() && words.windows(phrase.len()).any(|w| w == phrase)
+}
+
+fn has_unnegated_word(words: &[&str], target: &str) -> bool {
+    for (i, &w) in words.iter().enumerate() {
+        if w != target {
+            continue;
+        }
+        let prev1 = i.checked_sub(1).and_then(|j| words.get(j)).copied();
+        let prev2 = i.checked_sub(2).and_then(|j| words.get(j)).copied();
+        let negated = prev1.is_some_and(is_negator)
+            || (prev1 == Some("assuming") && prev2.is_some_and(is_negator))
+            || (prev1 == Some("of") && prev2 == Some("independent"));
+        if !negated {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_unnegated_phrase(words: &[&str], phrase: &[&str]) -> bool {
+    if phrase.is_empty() {
+        return false;
+    }
+    for (i, w) in words.windows(phrase.len()).enumerate() {
+        if w != phrase {
+            continue;
+        }
+        let prev1 = i.checked_sub(1).and_then(|j| words.get(j)).copied();
+        if !prev1.is_some_and(is_negator) {
+            return true;
+        }
+    }
+    false
+}
+
+fn push_string_values(value: &Value, out: &mut String) {
+    match value {
+        Value::String(s) => {
+            out.push_str(s);
+            out.push(' ');
+        }
+        Value::Array(items) => {
+            for item in items {
+                push_string_values(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn assess(e: &Value, t: &Target) -> (Value, Vec<&'static str>) {
-    let features = [
+    let mut prose = String::new();
+    for k in [
         "title",
         "name",
         "decl_name",
         "summary",
         "tags",
         "signature_excerpt",
-        "preconditions",
-        "applicable_shift_regimes",
-        "shift_regime",
-        "quantifier_mode",
         "statement",
-        "assumptions",
-        "proof_strength",
-        "status",
-        "kind",
-    ]
-    .map(|k| e[k].to_string())
-    .join(" ")
-    .to_ascii_lowercase();
-    let words: BTreeSet<_> = features
+    ] {
+        push_string_values(&e[k], &mut prose);
+    }
+    let prose = prose.to_ascii_lowercase();
+    let words_vec: Vec<&str> = prose
         .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|s| !s.is_empty())
         .collect();
-    let shift = if features.contains("fixed_h")
-        || features.contains("fixed_shift")
-        || features.contains("fixed shift")
-        || features.contains("fixed-shift")
+    let words: BTreeSet<&str> = words_vec.iter().copied().collect();
+    let idents: BTreeSet<&str> = prose
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    // Structured-first shift regime detection; preserves raw applicable_shift_regimes.
+    let mut regimes = BTreeSet::new();
+    if let Some(s) = e["shift_regime"].as_str() {
+        let norm = s.trim().to_ascii_lowercase();
+        if !norm.is_empty() {
+            regimes.insert(norm);
+        }
+    }
+    if let Some(list) = e["applicable_shift_regimes"].as_array() {
+        for item in list {
+            if let Some(s) = item.as_str() {
+                let norm = s.trim().to_ascii_lowercase();
+                if !norm.is_empty() {
+                    regimes.insert(norm);
+                }
+            }
+        }
+    }
+    let shift: &str = if !regimes.is_empty() {
+        if regimes.contains(t.shift_regime.as_str()) {
+            match t.shift_regime.as_str() {
+                "all_finite" => "all_finite",
+                "all_even_n" => "all_even_n",
+                "fixed_shift" => "fixed_shift",
+                _ => "unknown",
+            }
+        } else if regimes.contains("all_finite") {
+            "all_finite"
+        } else if regimes.contains("all_even_n") {
+            "all_even_n"
+        } else if regimes.contains("fixed_shift") || regimes.contains("fixed_h") {
+            "fixed_shift"
+        } else {
+            "unknown"
+        }
+    } else if idents.contains("fixed_h")
+        || idents.contains("fixed_shift")
+        || has_phrase(&words_vec, &["fixed", "shift"])
     {
         "fixed_shift"
-    } else if features.contains("all_even_n") || features.contains("all even n") {
+    } else if idents.contains("all_finite") || has_unnegated_phrase(&words_vec, &["all", "finite"])
+    {
+        "all_finite"
+    } else if (idents.contains("all_even_n") && !idents.contains("not_all_even_n"))
+        || has_unnegated_phrase(&words_vec, &["all", "even", "n"])
+    {
         "all_even_n"
     } else {
         "unknown"
     };
-    let mode = if words.contains("average") || words.contains("averages") || words.contains("mean")
+    let shift_covers = shift == t.shift_regime
+        || (shift == "all_finite"
+            && matches!(t.shift_regime.as_str(), "all_even_n" | "fixed_shift"));
+
+    // Structured-first quantifier mode detection.
+    let mode = match e["quantifier_mode"]
+        .as_str()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
     {
-        "average"
-    } else if words.contains("pointwise") {
-        "pointwise"
-    } else {
-        "unknown"
+        Some("average") => "average",
+        Some("pointwise") => "pointwise",
+        _ if words.contains("average") || words.contains("averages") || words.contains("mean") => {
+            "average"
+        }
+        _ if words.contains("pointwise") => "pointwise",
+        _ => "unknown",
     };
+
+    // Existence vs quantitative labelling.
+    let bound_kind = match e["bound_kind"]
+        .as_str()
+        .or_else(|| e["statement_kind"].as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("quantitative") => "quantitative",
+        Some("existence") => "existence",
+        _ if words.contains("quantitative")
+            || has_phrase(&words_vec, &["explicit", "bound"])
+            || has_phrase(&words_vec, &["upper", "bound"])
+            || has_phrase(&words_vec, &["lower", "bound"])
+            || has_phrase(&words_vec, &["error", "bound"]) =>
+        {
+            "quantitative"
+        }
+        _ if words.contains("existence")
+            || words.contains("exists")
+            || words.contains("qualitative") =>
+        {
+            "existence"
+        }
+        _ => "unknown",
+    };
+
+    // Assumptions (trimmed, negation-aware, ignore unconditional/none).
     let mut assumptions = BTreeSet::new();
     if let Some(list) = e["assumptions"].as_array() {
         for a in list {
-            assumptions.insert(a.as_str().unwrap_or("unknown").to_ascii_uppercase());
+            if let Some(raw) = a.as_str() {
+                let norm = raw.trim().to_ascii_uppercase();
+                if !norm.is_empty() && !matches!(norm.as_str(), "UNCONDITIONAL" | "NONE") {
+                    assumptions.insert(norm);
+                }
+            } else {
+                assumptions.insert("UNKNOWN".into());
+            }
         }
-    } else if let Some(a) = e["assumptions"].as_str() {
-        if !a.is_empty() && a != "unconditional" {
-            assumptions.insert(a.to_ascii_uppercase());
+    } else if let Some(raw) = e["assumptions"].as_str() {
+        let norm = raw.trim().to_ascii_uppercase();
+        if !norm.is_empty() && !matches!(norm.as_str(), "UNCONDITIONAL" | "NONE") {
+            assumptions.insert(norm);
         }
     } else if !e["assumptions"].is_null() {
         assumptions.insert("UNKNOWN".into());
     }
     for a in ["grh", "rh", "eh"] {
-        if e[format!("assumes_{a}")] == true || words.contains(a) {
+        let flag = &e[format!("assumes_{a}")];
+        if flag == true || (flag != false && has_unnegated_word(&words_vec, a)) {
             assumptions.insert(a.to_ascii_uppercase());
         }
     }
-    let strength = if words.contains("conjectural") || words.contains("conjecture") {
+
+    // Proof status / strength: never let `unconditional: true` promote
+    // numerical, sorry, axiom, open, disproved, barrier, or unverified entries.
+    let status_lower = e["status"].as_str().map(|s| s.trim().to_ascii_lowercase());
+    let proof_status_lower = e["proof_status"]
+        .as_str()
+        .map(|s| s.trim().to_ascii_lowercase());
+    let kind_lower = e["kind"].as_str().map(|s| s.trim().to_ascii_lowercase());
+    let strength = if e["has_sorry"] == true
+        || status_lower.as_deref() == Some("sorry")
+        || proof_status_lower.as_deref() == Some("sorry")
+    {
+        "unproven_sorry"
+    } else if matches!(status_lower.as_deref(), Some("axiom" | "axiomatic"))
+        || proof_status_lower.as_deref() == Some("axiom")
+    {
+        "axiom_assumed"
+    } else if matches!(
+        status_lower.as_deref(),
+        Some("false" | "disproved" | "refuted" | "barrier")
+    ) || kind_lower.as_deref() == Some("barrier")
+    {
+        "disproved_or_barrier"
+    } else if proof_status_lower.as_deref() == Some("numerical")
+        || status_lower.as_deref() == Some("numerical")
+    {
+        "numerical"
+    } else if e["verified"] == false
+        || matches!(status_lower.as_deref(), Some("open" | "unverified"))
+    {
+        "unverified"
+    } else if words.contains("conjectural")
+        || words.contains("conjecture")
+        || matches!(status_lower.as_deref(), Some("conjectural" | "conjecture"))
+    {
         "conjectural"
     } else if !assumptions.is_empty()
-        || words.contains("conditional")
         || e["unconditional"] == false
+        || has_unnegated_word(&words_vec, "conditional")
     {
         "conditional"
     } else if e["unconditional"] == true
         || e["proof_strength"] == "proven_unconditional"
-        || e["status"] == "proven_unconditional"
+        || matches!(
+            status_lower.as_deref(),
+            Some("proven_unconditional" | "verified")
+        )
     {
         "proven_unconditional"
     } else {
         "unknown"
     };
+
     let mut reasons = vec![];
-    if shift != t.shift_regime {
+    if !shift_covers {
         reasons.push(
-            if shift == "fixed_shift" && t.shift_regime == "all_even_n" {
+            if shift == "fixed_shift"
+                && matches!(t.shift_regime.as_str(), "all_even_n" | "all_finite")
+            {
                 "fixed_shift_vs_all_range"
             } else {
                 "shift_mismatch"
@@ -283,13 +506,27 @@ fn assess(e: &Value, t: &Target) -> (Value, Vec<&'static str>) {
             "quantifier_mismatch"
         });
     }
-    if strength == "unknown"
-        || words.contains("barrier")
-        || e["status"]
-            .as_str()
-            .is_some_and(|s| s.eq_ignore_ascii_case("false"))
-    {
-        reasons.push("unverified_statement");
+    if let Some(target_bk) = t.bound_kind.as_deref() {
+        if bound_kind != target_bk {
+            reasons.push(
+                if matches!(
+                    (bound_kind, target_bk),
+                    ("existence", "quantitative") | ("quantitative", "existence")
+                ) {
+                    "existence_vs_quantitative"
+                } else {
+                    "bound_kind_mismatch"
+                },
+            );
+        }
+    }
+    match strength {
+        "unproven_sorry" => reasons.push("contains_sorry"),
+        "numerical" => reasons.push("numerical_not_proof"),
+        "axiom_assumed" | "disproved_or_barrier" | "unverified" | "unknown" => {
+            reasons.push("unverified_statement")
+        }
+        _ => {}
     }
     if strength == "conjectural"
         || strength == "conditional" && t.proof_strength == "proven_unconditional"
@@ -303,7 +540,14 @@ fn assess(e: &Value, t: &Target) -> (Value, Vec<&'static str>) {
         reasons.push("assumption_not_allowed");
     }
     (
-        json!({"shift_regime":shift,"quantifier_mode":mode,"proof_strength":strength,"assumptions":assumptions}),
+        json!({
+            "shift_regime": shift,
+            "applicable_shift_regimes": regimes,
+            "quantifier_mode": mode,
+            "bound_kind": bound_kind,
+            "proof_strength": strength,
+            "assumptions": assumptions,
+        }),
         reasons,
     )
 }
@@ -346,12 +590,18 @@ pub fn retrieve(
             || !ids.insert(gap.gap_id.clone())
             || gap.query.trim().is_empty()
             || gap.sources.is_empty()
-            || !matches!(t.shift_regime.as_str(), "fixed_shift" | "all_even_n")
+            || !matches!(
+                t.shift_regime.as_str(),
+                "fixed_shift" | "all_even_n" | "all_finite"
+            )
             || !matches!(t.quantifier_mode.as_str(), "average" | "pointwise")
             || !matches!(
                 t.proof_strength.as_str(),
                 "conditional" | "proven_unconditional"
             )
+            || t.bound_kind
+                .as_deref()
+                .is_some_and(|bk| !matches!(bk, "existence" | "quantitative"))
         {
             return Err("invalid gap".into());
         }
@@ -375,13 +625,7 @@ pub fn retrieve(
             }
             for (id, row) in &src.entries {
                 let entry = row.expand(&idx.contents).ok_or("corrupt_index")?;
-                let hay = entry
-                    .as_object()
-                    .unwrap()
-                    .values()
-                    .map(super::searchable)
-                    .collect::<Vec<_>>()
-                    .join(" ");
+                let hay = super::searchable_entry(&entry);
                 if !gap
                     .query
                     .split_whitespace()
