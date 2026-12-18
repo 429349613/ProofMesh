@@ -3,10 +3,11 @@
 //! service-layer prototype: a production deployment can map the same records
 //! to PostgreSQL and the original Host auth/lease checks.
 
-use pm_service::research_loop::StateLock;
+use pm_service::research_loop::{atomic_write_bytes, StateLock};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::Path;
+use std::time::Duration;
 
 pub const LEDGER_SCHEMA_VERSION: u32 = 1;
 pub const DELIVERED_PENDING_REVIEW: &str = "delivered_pending_review";
@@ -72,7 +73,14 @@ pub fn fingerprint(
     direction: &str,
     input_fingerprint: &str,
 ) -> String {
-    format!("{project_id}|{task_id}|{target_version}|{direction}|{input_fingerprint}")
+    json!([
+        project_id,
+        task_id,
+        target_version,
+        direction,
+        input_fingerprint,
+    ])
+    .to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -132,11 +140,11 @@ impl SharedLedger {
     }
 
     pub fn load(path: &Path) -> Result<Self, String> {
-        if !path.exists() {
-            return Ok(Self::default());
-        }
-        let raw =
-            std::fs::read_to_string(path).map_err(|e| format!("read shared ledger failed: {e}"))?;
+        let raw = match std::fs::read_to_string(path) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(format!("read shared ledger failed: {e}")),
+        };
         let ledger: Self = serde_json::from_str(raw.trim_start_matches('\u{feff}'))
             .map_err(|e| format!("invalid shared ledger JSON: {e}"))?;
         ledger.validate()?;
@@ -145,41 +153,25 @@ impl SharedLedger {
 
     pub fn save_atomic(&self, path: &Path) -> Result<(), String> {
         self.validate()?;
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("create shared ledger directory failed: {e}"))?;
-        }
-        let dir = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        let mut temp = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
-        #[cfg(unix)]
-        if let Ok(old) = std::fs::metadata(path) {
-            temp.as_file()
-                .set_permissions(old.permissions())
-                .map_err(|e| e.to_string())?;
-        }
-        serde_json::to_writer_pretty(&mut temp, self).map_err(|e| e.to_string())?;
-        temp.as_file().sync_all().map_err(|e| e.to_string())?;
-        temp.persist(path)
-            .map_err(|e| format!("replace shared ledger: {e}"))?;
-        #[cfg(unix)]
-        std::fs::File::open(dir)
-            .and_then(|dir| dir.sync_all())
-            .map_err(|e| e.to_string())?;
-        Ok(())
+        let mut bytes = serde_json::to_vec_pretty(self)
+            .map_err(|e| format!("serialize shared ledger failed: {e}"))?;
+        bytes.push(b'\n');
+        atomic_write_bytes(path, &bytes)
     }
 
     pub fn record_delivery(&mut self, delivery: Delivery) -> Result<(), String> {
         self.validate()?;
-        if self.deliveries.iter().any(|item| {
-            item.project_id == delivery.project_id
-                && item.task_id == delivery.task_id
-                && item.work_id == delivery.work_id
+        if let Some(existing) = self.deliveries.iter().find(|item| {
+            item.work_id == delivery.work_id
                 && item.epoch == delivery.epoch
                 && item.member_id == delivery.member_id
         }) {
+            if existing.project_id != delivery.project_id || existing.task_id != delivery.task_id {
+                return Err(
+                    "delivery receipt conflict: existing record belongs to a different project/task"
+                        .into(),
+                );
+            }
             return Ok(());
         }
         self.deliveries.push(delivery);
@@ -221,7 +213,9 @@ impl SharedLedger {
             if !active {
                 continue;
             }
-            if attempt_purpose == "handover_recovery" && work_id == Some(item.work_id) {
+            if matches!(attempt_purpose, "handover_recovery" | "recovered_handoff")
+                && work_id == Some(item.work_id)
+            {
                 continue;
             }
             if explicit {
@@ -241,6 +235,26 @@ impl SharedLedger {
             .iter_mut()
             .find(|d| d.work_id == work_id && d.epoch == epoch)
         else {
+            return false;
+        };
+        item.status = status.to_string();
+        true
+    }
+
+    pub fn mark_delivery_scoped(
+        &mut self,
+        project_id: &str,
+        task_id: &str,
+        work_id: u64,
+        epoch: u64,
+        status: &str,
+    ) -> bool {
+        let Some(item) = self.deliveries.iter_mut().find(|d| {
+            d.project_id == project_id
+                && d.task_id == task_id
+                && d.work_id == work_id
+                && d.epoch == epoch
+        }) else {
             return false;
         };
         item.status = status.to_string();
@@ -279,7 +293,10 @@ impl SharedLedger {
                 recipient_member: recipient_member.into(),
                 recipient_instance: recipient_instance.into(),
                 event_id,
-                work_id,
+                work_id: event
+                    .get("work_id")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(work_id),
                 kind: event
                     .get("kind")
                     .and_then(Value::as_str)
@@ -311,6 +328,9 @@ impl SharedLedger {
         }) else {
             return false;
         };
+        if item.status == "escalated" {
+            return false;
+        }
         if item.status == "pending" {
             item.status = "acked".into();
         }
@@ -345,6 +365,7 @@ impl SharedLedger {
         work.lease = None;
         work.result = None;
         work.handoff_note = None;
+        work.history.clear();
         work.history.push(json!({"op":"create","at": now_secs()}));
         self.aux.push(work);
         Ok(())
@@ -409,7 +430,7 @@ impl SharedLedger {
             return Err("aux lease member/instance/epoch mismatch".into());
         }
         lease.expires_at = now.saturating_add(ttl_seconds);
-        lease.renewed_count += 1;
+        lease.renewed_count = lease.renewed_count.saturating_add(1);
         let new_expiry = lease.expires_at;
         item.history
             .push(json!({"op":"renew","epoch":epoch,"at":now,"expires_at":new_expiry}));
@@ -496,6 +517,10 @@ impl SharedLedger {
     }
 
     pub fn accept_aux(&mut self, aux_id: &str, reviewer: &str, now: u64) -> Result<(), String> {
+        let reviewer = reviewer.trim();
+        if reviewer.is_empty() {
+            return Err("reviewer is required".into());
+        }
         let item = self.aux_mut(aux_id)?;
         if item.state != "submitted" {
             return Err("only submitted aux work can be accepted".into());
@@ -503,8 +528,9 @@ impl SharedLedger {
         let author = item
             .lease
             .as_ref()
-            .map(|lease| lease.member_id.clone())
-            .unwrap_or_default();
+            .map(|lease| lease.member_id.trim())
+            .filter(|member| !member.is_empty())
+            .ok_or_else(|| "aux work is missing its submitting author lease".to_string())?;
         if author == reviewer {
             return Err("independent reviewer required; author cannot self-accept".into());
         }
@@ -529,8 +555,12 @@ pub struct LedgerGuard {
 
 impl LedgerGuard {
     pub fn acquire(ledger_path: &Path) -> Result<Self, String> {
+        Self::acquire_with_timeout(ledger_path, Duration::from_secs(5))
+    }
+
+    pub fn acquire_with_timeout(ledger_path: &Path, timeout: Duration) -> Result<Self, String> {
         Ok(Self {
-            _lock: StateLock::acquire(ledger_path)?,
+            _lock: StateLock::acquire_with_timeout(ledger_path, timeout)?,
         })
     }
 }
@@ -705,5 +735,53 @@ mod tests {
         assert_eq!(loaded, ledger);
         assert_eq!(loaded.aux.len(), 2);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ledger_hardening_fingerprint_aux_and_inbox() {
+        assert_ne!(
+            fingerprint("a|b", "c", 1, "d", "e"),
+            fingerprint("a", "b|c", 1, "d", "e")
+        );
+        let mut ledger = SharedLedger::default();
+        assert_eq!(
+            ledger.ingest_events(
+                "b",
+                "inst-b",
+                0,
+                &[json!({"event_id": 7, "work_id": 42, "kind": "observation", "content": "hi"})],
+                10,
+                Some(15)
+            ),
+            1
+        );
+        assert_eq!(ledger.inbox[0].work_id, 42);
+        assert_eq!(ledger.escalate_due(15), 1);
+        assert!(!ledger.ack_inbox("b", "inst-b", 7));
+
+        ledger
+            .create_aux(AuxWork {
+                aux_id: "aux-exp".into(),
+                project_id: "p".into(),
+                task_id: "t".into(),
+                kind: "reproduce".into(),
+                input_snapshot: "snap".into(),
+                state: "open".into(),
+                lease: None,
+                result: None,
+                handoff_note: None,
+                history: vec![json!({"forged": true})],
+            })
+            .unwrap();
+        assert_eq!(ledger.aux[0].history.len(), 1);
+        ledger.claim_aux("aux-exp", "a", "a:1", 10, 5).unwrap();
+        ledger.expire_aux("aux-exp", 15).unwrap();
+        let l2 = ledger.claim_aux("aux-exp", "b", "b:1", 16, 10).unwrap();
+        ledger
+            .submit_aux("aux-exp", "b", "b:1", l2.epoch, json!({"ok": true}), 17)
+            .unwrap();
+        assert!(ledger.accept_aux("aux-exp", "   ", 18).is_err());
+        ledger.aux[0].lease = None;
+        assert!(ledger.accept_aux("aux-exp", "c", 18).is_err());
     }
 }
