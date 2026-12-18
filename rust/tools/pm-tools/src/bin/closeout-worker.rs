@@ -12,6 +12,7 @@ use pm_tools::closeout_ledger::{Delivery, LedgerGuard, SharedLedger, DELIVERED_P
 use reqwest::Client;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::OpenOptions;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -20,33 +21,49 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MODEL_ID: &str = "gpt-5.4";
 const HARNESS: &str = "deepseek-harness";
+const ALLOWED_PURPOSES: [&str; 7] = [
+    "new",
+    "repair",
+    "new_evidence",
+    "new_version",
+    "independent_reproduce",
+    "handover_recovery",
+    "recovered_handoff",
+];
+const MAX_EVIDENCE_BYTES: usize = 3800;
+const LIST_PAGE_LIMIT: u64 = 100;
+const MAX_LIST_PAGES: usize = 50;
 /// Calls made by one complete item after the prospective claim: claim, work
-/// events readback, context read, observation, complete, pre-handoff events,
-/// handoff, handoff readback and final order refresh.
-const ITEM_CALLS_AFTER_CLAIM: u32 = 9;
+/// events readback, context read, observation, complete, server ledger record,
+/// pre-handoff events, handoff, handoff readback and final order refresh (plus
+/// small safety margin for a blocker check).
+const ITEM_CALLS_AFTER_CLAIM: u32 = 11;
 /// One task-list call before the prospective claim plus the post-claim calls.
-const ITEM_CALLS_INCLUDING_LIST: u32 = 10;
+const ITEM_CALLS_INCLUDING_LIST: u32 = 12;
 const ITEM_TIME_RESERVE_SECS: u64 = 5;
 const HELP: &str = "\
-closeout-worker — one member/process exploration worker (#725 Closeout A)
+closeout-worker — one member/process exploration worker (#725 Closeout A/B)
 
 USAGE:
   closeout-worker <command> --server URL --token-file PATH --instance-id NAME [OPTIONS]
   closeout-worker aux-<action> --ledger PATH [AUX OPTIONS]
 
 COMMANDS:
-  preflight     read project binding, health identity, tools/list and budget; no writes
-  discover      list project scope and current exploration orders with eligibility reasons
-  once          plan or execute one bounded item (read-only unless --allow-write)
+  preflight     read project binding, health identity, tools/list and budget; strictly read-only
+  discover      list project scope and current exploration orders with eligibility reasons; read-only
+  submit        formal submission for an existing active lease (--work-id N --epoch E --evidence-file PATH):
+                publishes observation/complete, records to server E1 ledger BEFORE handoff
+  once          plan or execute one bounded item (strictly read-only unless --allow-write)
   run           explicit limited loop (--max-items 1..=2) with pause/budget/no-work stop
   pause         set a persistent pause marker in --state-dir (no claim)
   resume        clear the pause marker
-  export        print durable state/ledger summary (no secrets)
-  inbox         fetch + persistently deduplicate current task events into shared ledger
+  export        print durable state/ledger summary (no secrets); strictly read-only
+  inbox         fetch + persistently deduplicate & escalate task events into shared ledger
   ack           acknowledge an inbox event (--event-id N)
   retrieve      build the fixed three-source research-reference receipt (--query TEXT)
   aux-create / aux-claim / aux-renew / aux-cancel / aux-expire / aux-handoff / aux-submit / aux-accept
-                local shared-ledger auxiliary work operations; never formal proof admission
+                local prototype shared-ledger auxiliary work operations; never formal proof admission
+                (use --aux-id, --task-id, --kind, --member, --event-id, --ttl-seconds, --note, --result-file, --reviewer)
 
 OPTIONS:
   --server URL          Rust Host base URL (or /mcp; loopback/local approved Host only by operator)
@@ -54,26 +71,26 @@ OPTIONS:
   --project-id ID       default parity-725
   --task-id ID          required if the project has more than one approved binding
   --instance-id NAME    protocol agent_id for this process (must be member or member:suffix)
-  --model-id ID         model tier identity (default gpt-5.4, tier B in the fixed compat service)
+  --model-id ID         model tier identity (default gpt-5.4)
   --state-dir DIR       per-instance durable state directory
-  --ledger PATH         shared cross-member delivery/inbox ledger (default DIR/shared-ledger.json)
-  --purpose P           new | repair | new_evidence | new_version | independent_reproduce | handover_recovery
-  --max-items N         default 1; explicit limited loop allows 1..=2
-  --max-calls N         hard cap on ALL HTTP requests this invocation sends, from
-                        startup through handoff/readback (default 16); a claim is
-                        only started when a full post-claim reserve (9 requests)
-                        remains, and no request is sent past N
-  --max-minutes N       hard wall-clock cap for this invocation (default 8); each
-                        request is checked against the absolute deadline and
-                        bounded by the remaining time
-  --allow-write         explicit isolated-write opt-in; without it once/run are read-only plans
+  --ledger PATH         local cache shared ledger (default DIR/shared-ledger.json)
+  --purpose P           new | repair | new_evidence | new_version | independent_reproduce | handover_recovery | recovered_handoff
+  --evidence-file PATH  formal research observation/evidence file (required for writes unless --drill)
+  --summary TEXT        optional complete-report summary text
+  --summary-file PATH   optional complete-report summary file
+  --handoff-note TEXT   optional handoff note text
+  --work-id N           target work_id for `submit`
+  --epoch E             target lease epoch for `submit`
+  --no-handoff          for `submit`, record server ledger receipt without releasing the lease
+  --drill               explicit opt-in to emit marked fixed [DRILL] text instead of --evidence-file
+  --local-ledger-only   skip POST /api/research/closeout/* (for hosts without research-closeout enabled)
+  --max-items N         per-invocation item cap (default 1; `once` always forces 1; `run` allows 1..=2)
+  --max-calls N         hard cap on ALL HTTP requests this invocation sends (default 24)
+  --max-minutes N       hard wall-clock cap for this invocation (default 8)
+  --allow-write         explicit isolated-write opt-in; without it zero disk or server writes occur
   --trace PATH          append sanitized call/result trace JSONL
   --query TEXT          query for the retrieve command
   --help
-
-STOP:
-  Ctrl-C/kill this process, or create DIR/paused (`pause`). Exit is bounded by
-  max-items/calls/minutes; no background daemon or paid service is started.
 ";
 
 #[derive(Clone)]
@@ -95,6 +112,16 @@ struct Args {
     trace: Option<PathBuf>,
     query: Option<String>,
     event_id: Option<u64>,
+    // formal / drill submission options
+    evidence_file: Option<PathBuf>,
+    summary: Option<String>,
+    summary_file: Option<PathBuf>,
+    handoff_note: Option<String>,
+    work_id: Option<u64>,
+    epoch: Option<u64>,
+    no_handoff: bool,
+    drill: bool,
+    local_ledger_only: bool,
     // aux-only
     aux_id: Option<String>,
     aux_kind: Option<String>,
@@ -119,12 +146,21 @@ impl Default for Args {
             ledger: None,
             purpose: "new".into(),
             max_items: 1,
-            max_calls: 16,
+            max_calls: 24,
             max_minutes: 8,
             allow_write: false,
             trace: None,
             query: None,
             event_id: None,
+            evidence_file: None,
+            summary: None,
+            summary_file: None,
+            handoff_note: None,
+            work_id: None,
+            epoch: None,
+            no_handoff: false,
+            drill: false,
+            local_ledger_only: false,
             aux_id: None,
             aux_kind: None,
             member: None,
@@ -170,6 +206,15 @@ fn parse_args() -> Result<Args, String> {
             "--event-id" => {
                 args.event_id = Some(value()?.parse().map_err(|_| "--event-id integer")?)
             }
+            "--evidence-file" => args.evidence_file = Some(PathBuf::from(value()?)),
+            "--summary" => args.summary = Some(value()?),
+            "--summary-file" => args.summary_file = Some(PathBuf::from(value()?)),
+            "--handoff-note" => args.handoff_note = Some(value()?),
+            "--work-id" => args.work_id = Some(value()?.parse().map_err(|_| "--work-id integer")?),
+            "--epoch" => args.epoch = Some(value()?.parse().map_err(|_| "--epoch integer")?),
+            "--no-handoff" => args.no_handoff = true,
+            "--drill" => args.drill = true,
+            "--local-ledger-only" => args.local_ledger_only = true,
             "--aux-id" => args.aux_id = Some(value()?),
             "--kind" => args.aux_kind = Some(value()?),
             "--member" => args.member = Some(value()?),
@@ -185,6 +230,16 @@ fn parse_args() -> Result<Args, String> {
     }
     if !(1..=2).contains(&args.max_items) {
         return Err("--max-items must be 1 or 2".into());
+    }
+    if !ALLOWED_PURPOSES.contains(&args.purpose.as_str()) {
+        return Err(format!(
+            "invalid --purpose {:?}; expected one of: {}",
+            args.purpose,
+            ALLOWED_PURPOSES.join(", ")
+        ));
+    }
+    if args.command == "once" {
+        args.max_items = 1;
     }
     if args.max_calls <= 2 || args.max_minutes == 0 {
         return Err(
@@ -241,6 +296,95 @@ impl Trace {
     }
 }
 
+#[derive(Debug)]
+enum McpError {
+    Http {
+        status: u16,
+        retry_after: Option<u64>,
+        detail: String,
+    },
+    Rpc {
+        code: i64,
+        message: String,
+    },
+    Tool(String),
+    Transport(String),
+    Other(String),
+}
+
+impl std::fmt::Display for McpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Http {
+                status,
+                retry_after: Some(secs),
+                detail,
+            } => write!(f, "HTTP {status} (retry-after={secs}s): {detail}"),
+            Self::Http { status, detail, .. } => write!(f, "HTTP {status}: {detail}"),
+            Self::Rpc { code, message } => write!(f, "JSON-RPC {code} {message}"),
+            Self::Tool(msg) => write!(f, "MCP tool error: {msg}"),
+            Self::Transport(msg) => write!(f, "transport: {msg}"),
+            Self::Other(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl McpError {
+    /// True when the server deterministically refused the request (so a
+    /// pending `claim_exploration` record did not create a lease and may be
+    /// cleared safely instead of deadlocking the worker).
+    fn is_deterministic_rejection(&self) -> bool {
+        match self {
+            Self::Http { status, .. } => {
+                (400..=499).contains(status) && !matches!(status, 408 | 429)
+            }
+            Self::Rpc { .. } | Self::Tool(_) => true,
+            Self::Transport(_) | Self::Other(_) => false,
+        }
+    }
+
+    fn status(&self) -> Option<u16> {
+        match self {
+            Self::Http { status, .. } => Some(*status),
+            _ => None,
+        }
+    }
+}
+
+fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .map(|secs| secs.min(60))
+}
+
+fn compression_hint(body: &str) -> bool {
+    let lower = body.to_ascii_lowercase();
+    lower.contains("accept-encoding")
+        || lower.contains("gzip")
+        || lower.contains("zstd")
+        || lower.contains("compress")
+}
+
+fn retry_delay_for_429(
+    attempt: u32,
+    retry_after: Option<u64>,
+    remaining: Duration,
+) -> Option<Duration> {
+    let secs = retry_after.unwrap_or_else(|| (1u64 << attempt.min(5)).min(30));
+    let delay = Duration::from_secs(secs.max(1));
+    if remaining <= delay + Duration::from_millis(200) {
+        None
+    } else {
+        Some(delay)
+    }
+}
+
+fn is_readonly_mcp_tool(tool: &str) -> bool {
+    matches!(tool, "list_exploration" | "read_exploration_context")
+}
+
 struct Mcp {
     http: Client,
     base: String,
@@ -265,9 +409,16 @@ impl Mcp {
             .trim_end_matches('/')
             .to_string();
         let http = Client::builder()
+            .gzip(true)
             .timeout(Duration::from_secs(20))
             .build()
             .map_err(|e| format!("HTTP client: {e}"))?;
+        let budget_secs = max_minutes
+            .checked_mul(60)
+            .ok_or_else(|| "--max-minutes overflows seconds".to_string())?;
+        let deadline = started
+            .checked_add(Duration::from_secs(budget_secs))
+            .ok_or_else(|| "--max-minutes overflows monotonic clock".to_string())?;
         Ok(Self {
             http,
             base,
@@ -275,7 +426,7 @@ impl Mcp {
             next_id: Default::default(),
             attempts: Default::default(),
             max_calls,
-            deadline: started + Duration::from_secs(max_minutes.saturating_mul(60)),
+            deadline,
         })
     }
 
@@ -319,129 +470,370 @@ impl Mcp {
     }
 
     async fn get_json(&self, path: &str) -> Result<(u16, Value), String> {
-        self.guard_before_call("get_json")?;
-        let timeout = self.request_timeout("get_json")?;
-        self.count_attempt();
-        let response = self
-            .http
-            .get(format!("{}{path}", self.base))
-            .bearer_auth(&self.token)
-            .timeout(timeout)
-            .send()
+        let mut attempt = 0u32;
+        loop {
+            self.guard_before_call("get_json")?;
+            let timeout = self.request_timeout("get_json")?;
+            self.count_attempt();
+            let response = self
+                .http
+                .get(format!("{}{path}", self.base))
+                .bearer_auth(&self.token)
+                .timeout(timeout)
+                .send()
+                .await
+                .map_err(|e| format!("GET {path}: {e}"))?;
+            let status = response.status().as_u16();
+            let retry_after = parse_retry_after(response.headers());
+            let text = response
+                .text()
+                .await
+                .map_err(|e| format!("GET {path} read: {e}"))?;
+            if status == 429 {
+                if compression_hint(&text) {
+                    return Err(format!(
+                        "GET {path}: HTTP 429 compression negotiation rejected (gzip enabled): {}",
+                        text.trim()
+                    ));
+                }
+                if let Some(delay) =
+                    retry_delay_for_429(attempt, retry_after, self.remaining_time())
+                {
+                    if self.attempts() < u64::from(self.max_calls) {
+                        tokio::time::sleep(delay).await;
+                        attempt += 1;
+                        continue;
+                    }
+                }
+                return Err(format!(
+                    "GET {path}: HTTP 429 rate-limited (budget/deadline reached)"
+                ));
+            }
+            return Ok((
+                status,
+                serde_json::from_str(text.trim()).unwrap_or(Value::Null),
+            ));
+        }
+    }
+
+    async fn post_json_idempotent(&self, path: &str, body: &Value) -> Result<Value, McpError> {
+        let mut attempt = 0u32;
+        loop {
+            self.guard_before_call(path).map_err(McpError::Other)?;
+            let timeout = self.request_timeout(path).map_err(McpError::Other)?;
+            self.count_attempt();
+            let response = self
+                .http
+                .post(format!("{}{path}", self.base))
+                .bearer_auth(&self.token)
+                .timeout(timeout)
+                .json(body)
+                .send()
+                .await
+                .map_err(|e| McpError::Transport(format!("POST {path}: {e}")))?;
+            let status = response.status().as_u16();
+            let retry_after = parse_retry_after(response.headers());
+            let text = response
+                .text()
+                .await
+                .map_err(|e| McpError::Transport(format!("POST {path} read: {e}")))?;
+            if status == 429 {
+                if compression_hint(&text) {
+                    return Err(McpError::Http {
+                        status,
+                        retry_after,
+                        detail: format!(
+                            "POST {path}: compression negotiation rejected (gzip enabled): {}",
+                            text.trim()
+                        ),
+                    });
+                }
+                if let Some(delay) =
+                    retry_delay_for_429(attempt, retry_after, self.remaining_time())
+                {
+                    if self.attempts() < u64::from(self.max_calls) {
+                        tokio::time::sleep(delay).await;
+                        attempt += 1;
+                        continue;
+                    }
+                }
+                return Err(McpError::Http {
+                    status,
+                    retry_after,
+                    detail: format!("POST {path}: rate-limited (budget/deadline reached)"),
+                });
+            }
+            if !(200..300).contains(&status) {
+                return Err(McpError::Http {
+                    status,
+                    retry_after,
+                    detail: format!("POST {path}: {}", text.trim()),
+                });
+            }
+            return serde_json::from_str(text.trim())
+                .map_err(|e| McpError::Other(format!("POST {path}: invalid JSON: {e}")));
+        }
+    }
+
+    async fn record_server_delivery(&self, payload: &Value) -> Result<Value, String> {
+        match self
+            .post_json_idempotent("/api/research/closeout/deliveries", payload)
             .await
-            .map_err(|e| format!("GET {path}: {e}"))?;
-        let status = response.status().as_u16();
-        let text = response
-            .text()
+        {
+            Ok(reply) => Ok(reply),
+            Err(err) if matches!(err.status(), Some(404 | 503)) => Err(format!(
+                "server closeout ledger unavailable ({err}); enable the `research-closeout` route group on the Host or pass --local-ledger-only"
+            )),
+            Err(err) => Err(format!("server closeout ledger record failed: {err}")),
+        }
+    }
+
+    async fn check_server_blocker(&self, payload: &Value) -> Result<Option<String>, String> {
+        match self
+            .post_json_idempotent("/api/research/closeout/delivery-blocker", payload)
             .await
-            .map_err(|e| format!("GET {path} read: {e}"))?;
-        Ok((
-            status,
-            serde_json::from_str(text.trim()).unwrap_or(Value::Null),
-        ))
+        {
+            Ok(reply) => Ok(if reply["blocked"] == true {
+                reply["reason"].as_str().map(str::to_string).or_else(|| {
+                    Some("duplicate_delivery_pending_review: blocked by server ledger".into())
+                })
+            } else {
+                None
+            }),
+            Err(err) if matches!(err.status(), Some(404 | 503)) => Err(format!(
+                "server closeout blocker unavailable ({err}); enable `research-closeout` or pass --local-ledger-only"
+            )),
+            Err(err) => Err(format!("server closeout blocker failed: {err}")),
+        }
+    }
+
+    async fn has_server_delivery(
+        &self,
+        project_id: &str,
+        task_id: &str,
+        work_id: u64,
+        epoch: u64,
+    ) -> Result<bool, String> {
+        let mut after: Option<i64> = None;
+        for _ in 0..MAX_LIST_PAGES {
+            let mut path = format!(
+                "/api/research/closeout/deliveries?project_id={}&task_id={}&limit={LIST_PAGE_LIMIT}",
+                encode_query_component(project_id),
+                encode_query_component(task_id),
+            );
+            if let Some(cursor) = after {
+                path.push_str(&format!("&after_delivery_id={cursor}"));
+            }
+            let (status, payload) = self.get_json(&path).await?;
+            if matches!(status, 404 | 503) {
+                return Err(format!(
+                    "server closeout ledger unavailable (HTTP {status}); enable `research-closeout` or pass --local-ledger-only"
+                ));
+            }
+            if status != 200 {
+                return Err(format!("server closeout list failed: HTTP {status}"));
+            }
+            let deliveries = payload["deliveries"]
+                .as_array()
+                .ok_or_else(|| "server closeout list missing deliveries array".to_string())?;
+            if deliveries.iter().any(|d| {
+                d["work_id"].as_u64() == Some(work_id) && d["epoch"].as_u64() == Some(epoch)
+            }) {
+                return Ok(true);
+            }
+            let has_more = payload["has_more"].as_bool().unwrap_or(false);
+            let next = payload["next_after_delivery_id"].as_i64();
+            if !has_more {
+                return Ok(false);
+            }
+            match next {
+                Some(cursor) if after.is_none_or(|prev| cursor > prev) => after = Some(cursor),
+                _ => return Err("server closeout list pagination cursor did not advance".into()),
+            }
+        }
+        Err("server closeout list exceeded MAX_LIST_PAGES".into())
+    }
+
+    async fn call_mcp(&self, tool: &str, arguments: Value) -> Result<Value, McpError> {
+        let mut attempt = 0u32;
+        loop {
+            self.guard_before_call(tool).map_err(McpError::Other)?;
+            let timeout = self.request_timeout(tool).map_err(McpError::Other)?;
+            self.count_attempt();
+            let id = self
+                .next_id
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let response = self
+                .http
+                .post(format!("{}/mcp", self.base))
+                .bearer_auth(&self.token)
+                .timeout(timeout)
+                .json(&json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":tool,"arguments":arguments}}))
+                .send()
+                .await
+                .map_err(|e| McpError::Transport(format!("{tool}: {e}")))?;
+            let status = response.status().as_u16();
+            let retry_after = parse_retry_after(response.headers());
+            let text = response
+                .text()
+                .await
+                .map_err(|e| McpError::Transport(format!("{tool} read: {e}")))?;
+            if status == 429 {
+                if compression_hint(&text) {
+                    return Err(McpError::Http {
+                        status,
+                        retry_after,
+                        detail: format!(
+                            "{tool}: compression negotiation rejected (gzip enabled): {}",
+                            text.trim()
+                        ),
+                    });
+                }
+                if is_readonly_mcp_tool(tool) {
+                    if let Some(delay) =
+                        retry_delay_for_429(attempt, retry_after, self.remaining_time())
+                    {
+                        if self.attempts() < u64::from(self.max_calls) {
+                            tokio::time::sleep(delay).await;
+                            attempt += 1;
+                            continue;
+                        }
+                    }
+                }
+                return Err(McpError::Http {
+                    status,
+                    retry_after,
+                    detail: format!("{tool}: rate-limited (no blind write retry)"),
+                });
+            }
+            if !(200..300).contains(&status) {
+                return Err(McpError::Http {
+                    status,
+                    retry_after,
+                    detail: format!("{tool}: {}", text.trim()),
+                });
+            }
+            let reply: Value = serde_json::from_str(text.trim())
+                .map_err(|e| McpError::Other(format!("{tool}: invalid JSON: {e}")))?;
+            if let Some(error) = reply.get("error") {
+                return Err(McpError::Rpc {
+                    code: error.get("code").and_then(Value::as_i64).unwrap_or(0),
+                    message: error
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                });
+            }
+            let result = reply.get("result").cloned().unwrap_or(Value::Null);
+            if result.get("isError").and_then(Value::as_bool) == Some(true) {
+                return Err(McpError::Tool(
+                    result
+                        .pointer("/content/0/text")
+                        .and_then(Value::as_str)
+                        .unwrap_or("isError=true")
+                        .to_string(),
+                ));
+            }
+            let body = result
+                .pointer("/content/0/text")
+                .and_then(Value::as_str)
+                .unwrap_or("{}");
+            return serde_json::from_str(body)
+                .map_err(|e| McpError::Other(format!("{tool}: malformed result: {e}")));
+        }
     }
 
     async fn call(&self, tool: &str, arguments: Value) -> Result<Value, String> {
-        self.guard_before_call(tool)?;
-        let timeout = self.request_timeout(tool)?;
-        self.count_attempt();
-        let id = self
-            .next_id
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let response = self.http.post(format!("{}/mcp", self.base)).bearer_auth(&self.token)
-            .timeout(timeout)
-            .json(&json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":tool,"arguments":arguments}}))
-            .send().await.map_err(|e| format!("{tool} transport: {e}"))?;
-        let status = response.status();
-        let text = response
-            .text()
+        self.call_mcp(tool, arguments)
             .await
-            .map_err(|e| format!("{tool} read: {e}"))?;
-        if !status.is_success() {
-            return Err(format!("{tool}: HTTP {status}"));
-        }
-        let reply: Value =
-            serde_json::from_str(text.trim()).map_err(|e| format!("{tool}: invalid JSON: {e}"))?;
-        if let Some(error) = reply.get("error") {
-            return Err(format!(
-                "{tool}: JSON-RPC {} {}",
-                error.get("code").and_then(Value::as_i64).unwrap_or(0),
-                error.get("message").and_then(Value::as_str).unwrap_or("")
-            ));
-        }
-        let result = reply.get("result").cloned().unwrap_or(Value::Null);
-        if result.get("isError").and_then(Value::as_bool) == Some(true) {
-            return Err(format!(
-                "{tool}: MCP tool error: {}",
-                result
-                    .pointer("/content/0/text")
-                    .and_then(Value::as_str)
-                    .unwrap_or("isError=true")
-            ));
-        }
-        let body = result
-            .pointer("/content/0/text")
-            .and_then(Value::as_str)
-            .unwrap_or("{}");
-        serde_json::from_str(body).map_err(|e| format!("{tool}: malformed result: {e}"))
+            .map_err(|e| format!("{tool}: {e}"))
     }
 
     async fn tools(&self) -> Result<Vec<String>, String> {
-        self.guard_before_call("tools/list")?;
-        let timeout = self.request_timeout("tools/list")?;
-        self.count_attempt();
-        let id = self
-            .next_id
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let response = self
-            .http
-            .post(format!("{}/mcp", self.base))
-            .bearer_auth(&self.token)
-            .timeout(timeout)
-            .json(&json!({"jsonrpc":"2.0","id":id,"method":"tools/list","params":{}}))
-            .send()
-            .await
-            .map_err(|e| format!("tools/list transport: {e}"))?;
-        let text = response
-            .text()
-            .await
-            .map_err(|e| format!("tools/list read: {e}"))?;
-        let reply: Value =
-            serde_json::from_str(text.trim()).map_err(|e| format!("tools/list JSON: {e}"))?;
-        if let Some(error) = reply.get("error") {
-            return Err(format!("tools/list JSON-RPC error {error}"));
+        let mut attempt = 0u32;
+        loop {
+            self.guard_before_call("tools/list")?;
+            let timeout = self.request_timeout("tools/list")?;
+            self.count_attempt();
+            let id = self
+                .next_id
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let response = self
+                .http
+                .post(format!("{}/mcp", self.base))
+                .bearer_auth(&self.token)
+                .timeout(timeout)
+                .json(&json!({"jsonrpc":"2.0","id":id,"method":"tools/list","params":{}}))
+                .send()
+                .await
+                .map_err(|e| format!("tools/list transport: {e}"))?;
+            let status = response.status();
+            let retry_after = parse_retry_after(response.headers());
+            let text = response
+                .text()
+                .await
+                .map_err(|e| format!("tools/list read: {e}"))?;
+            if status.as_u16() == 429 {
+                if compression_hint(&text) {
+                    return Err(format!(
+                        "tools/list: HTTP 429 compression negotiation rejected (gzip enabled): {}",
+                        text.trim()
+                    ));
+                }
+                if let Some(delay) =
+                    retry_delay_for_429(attempt, retry_after, self.remaining_time())
+                {
+                    if self.attempts() < u64::from(self.max_calls) {
+                        tokio::time::sleep(delay).await;
+                        attempt += 1;
+                        continue;
+                    }
+                }
+                return Err("tools/list: HTTP 429 rate-limited (budget/deadline reached)".into());
+            }
+            if !status.is_success() {
+                return Err(format!("tools/list: HTTP {status}"));
+            }
+            let reply: Value =
+                serde_json::from_str(text.trim()).map_err(|e| format!("tools/list JSON: {e}"))?;
+            if let Some(error) = reply.get("error") {
+                return Err(format!("tools/list JSON-RPC error {error}"));
+            }
+            return reply
+                .pointer("/result/tools")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|t| t.get("name").and_then(Value::as_str))
+                        .map(str::to_string)
+                        .collect()
+                })
+                .ok_or_else(|| "tools/list missing tools".into());
         }
-        reply
-            .pointer("/result/tools")
-            .and_then(Value::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(|t| t.get("name").and_then(Value::as_str))
-                    .map(str::to_string)
-                    .collect()
-            })
-            .ok_or_else(|| "tools/list missing tools".into())
     }
 }
 
 struct Binding {
     project: Value,
     task_id: String,
+    allowed_work_types: Value,
+    node_scope: Value,
     max_concurrent: u32,
 }
 
-async fn resolve_binding(mcp: &Mcp, args: &Args) -> Result<Binding, String> {
-    let (status, payload) = mcp.get_json("/api/research/projects").await?;
-    if status != 200 {
-        return Err(format!("project endpoint HTTP {status}"));
-    }
+fn select_binding_from_payload(
+    payload: &Value,
+    project_id: &str,
+    task_id_filter: Option<&str>,
+) -> Result<Binding, String> {
     let project = payload
         .get("projects")
         .and_then(Value::as_array)
-        .and_then(|items| items.iter().find(|p| p["project_id"] == args.project_id))
+        .and_then(|items| items.iter().find(|p| p["project_id"] == project_id))
         .cloned()
-        .ok_or_else(|| format!("project {} not visible", args.project_id))?;
+        .ok_or_else(|| format!("project {project_id} not visible"))?;
     if project["status"] != "active" {
         return Err(format!("project is not active: {}", project["status"]));
     }
@@ -452,10 +844,10 @@ async fn resolve_binding(mcp: &Mcp, args: &Args) -> Result<Binding, String> {
         .as_array()
         .cloned()
         .unwrap_or_default();
-    let binding = if let Some(task_id) = &args.task_id {
+    let binding = if let Some(task_id) = task_id_filter {
         bindings
             .iter()
-            .find(|b| b["task_id"] == task_id.as_str())
+            .find(|b| b["task_id"].as_str() == Some(task_id))
             .cloned()
     } else if bindings.len() == 1 {
         bindings.first().cloned()
@@ -463,8 +855,8 @@ async fn resolve_binding(mcp: &Mcp, args: &Args) -> Result<Binding, String> {
         None
     }
     .ok_or_else(|| "task binding not approved or ambiguous; pass --task-id".to_string())?;
-    if binding["enabled"] == false {
-        return Err("task binding disabled".into());
+    if binding.get("enabled").and_then(Value::as_bool) != Some(true) {
+        return Err("task binding is disabled or missing explicit enabled=true".into());
     }
     let types = binding["allowed_work_types"]
         .as_array()
@@ -473,21 +865,43 @@ async fn resolve_binding(mcp: &Mcp, args: &Args) -> Result<Binding, String> {
     if !types.iter().any(|t| t == "exploration") {
         return Err("binding does not allow exploration work".into());
     }
-    let scope = binding["node_scope"]
-        .as_array()
-        .map(|a| a.len())
-        .unwrap_or(0);
-    if scope > 0 {
-        return Err("binding has a non-empty node_scope; automatic whole-task claim is disabled for subtree-scoped work".into());
+    match binding.get("node_scope") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(items)) if items.is_empty() => {}
+        Some(Value::Array(_)) => {
+            return Err("binding has a non-empty node_scope; automatic whole-task claim is disabled for subtree-scoped work".into());
+        }
+        Some(_) => return Err("binding node_scope must be an array or null".into()),
     }
-    if binding["max_concurrent"].as_u64().unwrap_or(0) == 0 {
-        return Err("binding max_concurrent is zero".into());
-    }
+    let max_concurrent = binding
+        .get("max_concurrent")
+        .and_then(Value::as_u64)
+        .filter(|n| *n > 0)
+        .ok_or_else(|| "binding max_concurrent must be a positive integer".to_string())?;
+    let task_id = binding
+        .get("task_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "binding task_id is missing".to_string())?
+        .to_string();
     Ok(Binding {
+        allowed_work_types: binding["allowed_work_types"].clone(),
+        node_scope: binding
+            .get("node_scope")
+            .cloned()
+            .unwrap_or_else(|| json!([])),
         project,
-        task_id: binding["task_id"].as_str().unwrap_or("").into(),
-        max_concurrent: binding["max_concurrent"].as_u64().unwrap_or(1) as u32,
+        task_id,
+        max_concurrent: u32::try_from(max_concurrent).unwrap_or(u32::MAX),
     })
+}
+
+async fn resolve_binding(mcp: &Mcp, args: &Args) -> Result<Binding, String> {
+    let (status, payload) = mcp.get_json("/api/research/projects").await?;
+    if status != 200 {
+        return Err(format!("project endpoint HTTP {status}"));
+    }
+    select_binding_from_payload(&payload, &args.project_id, args.task_id.as_deref())
 }
 
 fn report(
@@ -524,9 +938,94 @@ async fn health_identity(mcp: &Mcp) -> Result<String, String> {
         .ok_or_else(|| "health did not expose member_id for this token".into())
 }
 
-fn state_and_ledger_paths(args: &Args) -> Result<(PathBuf, PathBuf), String> {
+struct SubmissionContent {
+    mode: &'static str,
+    observation: String,
+    complete: String,
+    handoff: String,
+    evidence_sha256: String,
+}
+
+fn read_bounded_text_file(path: &Path, flag: &str) -> Result<String, String> {
+    let raw = std::fs::read_to_string(path).map_err(|e| format!("{flag}: {e}"))?;
+    let normalized = raw.replace("\r\n", "\n");
+    let trimmed = normalized.trim().to_string();
+    if trimmed.is_empty() {
+        return Err(format!("{flag} must not be empty"));
+    }
+    if trimmed.len() > MAX_EVIDENCE_BYTES {
+        return Err(format!("{flag} exceeds {MAX_EVIDENCE_BYTES} bytes"));
+    }
+    Ok(trimmed)
+}
+
+fn load_submission_content(
+    args: &Args,
+    actor: &str,
+    work_id: u64,
+    epoch: u64,
+    context: &Value,
+) -> Result<SubmissionContent, String> {
+    let summary_override = if let Some(path) = &args.summary_file {
+        Some(read_bounded_text_file(path, "--summary-file")?)
+    } else if let Some(text) = &args.summary {
+        let t = text.replace("\r\n", "\n").trim().to_string();
+        if t.is_empty() || t.len() > MAX_EVIDENCE_BYTES {
+            return Err(format!("--summary must be 1..={MAX_EVIDENCE_BYTES} bytes"));
+        }
+        Some(t)
+    } else {
+        None
+    };
+    if let Some(path) = &args.evidence_file {
+        let observation = read_bounded_text_file(path, "--evidence-file")?;
+        let evidence_sha256 = hex::encode(Sha256::digest(observation.as_bytes()));
+        let complete = summary_override.unwrap_or_else(|| {
+            format!(
+                "Formal exploration complete report (work_id={work_id}, epoch={epoch}, evidence_sha256={evidence_sha256}); awaiting server ledger receipt before handoff."
+            )
+        });
+        let handoff = args.handoff_note.clone().unwrap_or_else(|| {
+            format!(
+                "Formal handoff after server ledger receipt (evidence_sha256={evidence_sha256})."
+            )
+        });
+        return Ok(SubmissionContent {
+            mode: "formal",
+            observation,
+            complete,
+            handoff,
+            evidence_sha256,
+        });
+    }
+    if args.drill {
+        let (text, evidence_sha256) = report(actor, work_id, epoch, context, None);
+        let observation = format!("[DRILL — NOT A FORMAL RESEARCH ARTIFACT]\n{text}");
+        let complete = summary_override.unwrap_or_else(|| {
+            "[DRILL] CI725 worker complete report; lease remains until handoff".into()
+        });
+        let handoff = args.handoff_note.clone().unwrap_or_else(|| {
+            "[DRILL] CI725 worker handoff; evidence/source/next step in observation".into()
+        });
+        return Ok(SubmissionContent {
+            mode: "drill",
+            observation,
+            complete,
+            handoff,
+            evidence_sha256,
+        });
+    }
+    Err(
+        "refusing to publish fixed drill text: pass --evidence-file PATH for a formal submission, or --drill for an explicit drill run"
+            .into(),
+    )
+}
+
+fn state_and_ledger_paths(args: &Args, allow_create: bool) -> Result<(PathBuf, PathBuf), String> {
     let dir = args.state_dir.clone().ok_or("--state-dir is required")?;
-    std::fs::create_dir_all(&dir).map_err(|e| format!("state dir: {e}"))?;
+    if allow_create {
+        std::fs::create_dir_all(&dir).map_err(|e| format!("state dir: {e}"))?;
+    }
     let ledger = args
         .ledger
         .clone()
@@ -571,6 +1070,26 @@ fn budget(args: &Args) -> Result<LoopBudget, String> {
     Ok(b)
 }
 
+fn encode_query_component(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn read_state_readonly(path: &Path, scope: &LoopScope) -> Result<Option<LoopState>, String> {
+    match std::fs::metadata(path) {
+        Ok(_) => LoopState::load_for(path, scope).map(Some),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("stat loop state failed: {error}")),
+    }
+}
+
 fn load_state_for_run(
     state_path: &Path,
     scope: &LoopScope,
@@ -578,12 +1097,16 @@ fn load_state_for_run(
     instance: &str,
     host_active_lease: bool,
 ) -> Result<LoopState, String> {
-    if state_path.exists() {
-        LoopState::load_for(state_path, scope)
-    } else if host_active_lease {
-        Err(format!("state_missing_but_host_has_active_lease member={member} instance={instance}; reconcile and hand off before claiming"))
-    } else {
-        LoopState::open_for_run(state_path, scope, true)
+    match std::fs::metadata(state_path) {
+        Ok(_) => LoopState::load_for(state_path, scope),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if host_active_lease {
+                Err(format!("state_missing_but_host_has_active_lease member={member} instance={instance}; reconcile and hand off before claiming"))
+            } else {
+                LoopState::open_for_run(state_path, scope, true)
+            }
+        }
+        Err(error) => Err(format!("stat loop state failed: {error}")),
     }
 }
 
@@ -697,23 +1220,29 @@ fn aux_command(args: &Args) -> Result<Value, String> {
             let epoch = args
                 .event_id
                 .ok_or("--event-id used as lease epoch for aux-submit")?;
-            let result = args
-                .result_file
-                .as_ref()
-                .map(std::fs::read_to_string)
-                .transpose()
-                .map_err(|e| format!("result file: {e}"))?
-                .and_then(|s| serde_json::from_str(&s).ok())
-                .unwrap_or_else(|| json!({"note": args.note}));
+            let result = match args.result_file.as_ref() {
+                Some(file) => {
+                    let raw =
+                        std::fs::read_to_string(file).map_err(|e| format!("result file: {e}"))?;
+                    serde_json::from_str::<Value>(&raw)
+                        .map_err(|e| format!("invalid JSON in --result-file: {e}"))?
+                }
+                None => json!({"note": args.note}),
+            };
             ledger.submit_aux(id, member, &args.instance_id, epoch, result, now())?;
             ledger.save_atomic(&path)?;
             Ok(json!({"aux_id": id, "state": "submitted"}))
         }
         "aux-cancel" => {
             let id = args.aux_id.as_deref().ok_or("--aux-id required")?;
+            let member = args
+                .member
+                .as_deref()
+                .filter(|m| !m.trim().is_empty())
+                .ok_or("--member required for aux-cancel")?;
             ledger.cancel_aux(id, now())?;
             ledger.save_atomic(&path)?;
-            Ok(json!({"aux_id": id, "state": "cancelled"}))
+            Ok(json!({"aux_id": id, "state": "cancelled", "cancelled_by": member}))
         }
         "aux-expire" => {
             let id = args.aux_id.as_deref().ok_or("--aux-id required")?;
@@ -732,22 +1261,230 @@ fn aux_command(args: &Args) -> Result<Value, String> {
     }
 }
 
-async fn fetch_task_listing(mcp: &Mcp, task_id: &str, after_work_id: u64) -> Result<Value, String> {
-    mcp.call(
-        "list_exploration",
-        json!({"task_id": task_id, "after_work_id": after_work_id, "since_id": 0, "limit": 100}),
-    )
-    .await
+async fn fetch_task_listing_all(
+    mcp: &Mcp,
+    task_id: &str,
+    start_after_work_id: u64,
+    start_since_id: u64,
+    paginate_events: bool,
+) -> Result<(Vec<Value>, Vec<Value>), String> {
+    let mut after_work_id = start_after_work_id;
+    let mut since_id = start_since_id;
+    let mut orders_by_id: BTreeMap<u64, Value> = BTreeMap::new();
+    let mut events_by_id: BTreeMap<u64, Value> = BTreeMap::new();
+    for _ in 0..MAX_LIST_PAGES {
+        let listed = mcp
+            .call(
+                "list_exploration",
+                json!({
+                    "task_id": task_id,
+                    "after_work_id": after_work_id,
+                    "since_id": since_id,
+                    "limit": LIST_PAGE_LIMIT,
+                }),
+            )
+            .await?;
+        let page_orders = listed["orders"].as_array().cloned().unwrap_or_default();
+        let page_events = listed["events"].as_array().cloned().unwrap_or_default();
+        let mut max_work = after_work_id;
+        for order in &page_orders {
+            if let Some(id) = order["work_id"].as_u64() {
+                max_work = max_work.max(id);
+                orders_by_id.insert(id, order.clone());
+            }
+        }
+        let mut max_event = since_id;
+        for event in &page_events {
+            if let Some(id) = event["event_id"].as_u64() {
+                max_event = max_event.max(id);
+                events_by_id.insert(id, event.clone());
+            }
+        }
+        let more_orders = (page_orders.len() as u64) >= LIST_PAGE_LIMIT && max_work > after_work_id;
+        let more_events = paginate_events
+            && (page_events.len() as u64) >= LIST_PAGE_LIMIT
+            && max_event > since_id;
+        after_work_id = max_work;
+        since_id = max_event;
+        if !more_orders && !more_events {
+            return Ok((
+                orders_by_id.into_values().collect(),
+                events_by_id.into_values().collect(),
+            ));
+        }
+    }
+    Err(format!(
+        "list_exploration for task {task_id} exceeded MAX_LIST_PAGES ({MAX_LIST_PAGES})"
+    ))
 }
 
-async fn fetch_work_events(mcp: &Mcp, work_id: u64) -> Result<Vec<Value>, String> {
+async fn fetch_work_events_all(
+    mcp: &Mcp,
+    work_id: u64,
+    start_since_id: u64,
+) -> Result<Vec<Value>, String> {
+    let mut since_id = start_since_id;
+    let mut events_by_id: BTreeMap<u64, Value> = BTreeMap::new();
+    for _ in 0..MAX_LIST_PAGES {
+        let listed = mcp
+            .call(
+                "list_exploration",
+                json!({"work_id": work_id, "since_id": since_id, "limit": LIST_PAGE_LIMIT}),
+            )
+            .await?;
+        let page_events = listed["events"].as_array().cloned().unwrap_or_default();
+        let mut max_event = since_id;
+        for event in &page_events {
+            if let Some(id) = event["event_id"].as_u64() {
+                max_event = max_event.max(id);
+                events_by_id.insert(id, event.clone());
+            }
+        }
+        if (page_events.len() as u64) >= LIST_PAGE_LIMIT && max_event > since_id {
+            since_id = max_event;
+        } else {
+            return Ok(events_by_id.into_values().collect());
+        }
+    }
+    Err(format!(
+        "list_exploration events for work {work_id} exceeded MAX_LIST_PAGES ({MAX_LIST_PAGES})"
+    ))
+}
+
+async fn fetch_single_order(
+    mcp: &Mcp,
+    task_id: &str,
+    work_id: u64,
+) -> Result<Option<Value>, String> {
     let listed = mcp
         .call(
             "list_exploration",
-            json!({"work_id": work_id, "since_id": 0, "limit": 100}),
+            json!({"work_id": work_id, "since_id": 0, "limit": 1}),
         )
         .await?;
-    Ok(listed["events"].as_array().cloned().unwrap_or_default())
+    if let Some(found) = listed["orders"]
+        .as_array()
+        .and_then(|items| {
+            items
+                .iter()
+                .find(|o| o["work_id"].as_u64() == Some(work_id))
+        })
+        .cloned()
+    {
+        return Ok(Some(found));
+    }
+    let (orders, _) =
+        fetch_task_listing_all(mcp, task_id, work_id.saturating_sub(1), 0, false).await?;
+    Ok(orders
+        .into_iter()
+        .find(|o| o["work_id"].as_u64() == Some(work_id)))
+}
+
+fn advance_work_monotonic(state: &mut LoopState, work_id: u64) -> Result<(), String> {
+    if work_id >= state.cursors.after_work_id {
+        state.advance_work_cursor(work_id)?;
+    }
+    Ok(())
+}
+
+fn advance_event_monotonic(state: &mut LoopState, event_id: u64) -> Result<(), String> {
+    if event_id >= state.cursors.since_id {
+        state.advance_event_cursor(event_id)?;
+    }
+    Ok(())
+}
+
+fn persist_local_delivery_cache(ledger_path: &Path, delivery: Delivery) -> Result<(), String> {
+    let _guard = LedgerGuard::acquire_with_timeout(ledger_path, Duration::from_secs(5))?;
+    let mut ledger = SharedLedger::load(ledger_path)?;
+    if let Some(existing) = ledger
+        .deliveries
+        .iter_mut()
+        .find(|d| d.work_id == delivery.work_id && d.epoch == delivery.epoch)
+    {
+        if existing.project_id != delivery.project_id || existing.task_id != delivery.task_id {
+            return Err(
+                "local ledger conflict: existing delivery belongs to another project/task".into(),
+            );
+        }
+        let mut merged: BTreeSet<u64> = existing.event_ids.iter().copied().collect();
+        merged.extend(delivery.event_ids.iter().copied());
+        existing.event_ids = merged.into_iter().collect();
+        ledger.save_atomic(ledger_path)?;
+        return Ok(());
+    }
+    ledger.record_delivery(delivery)?;
+    ledger.save_atomic(ledger_path)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn delivery_payload(
+    args: &Args,
+    task_id: &str,
+    version: u64,
+    direction: &str,
+    input_fp: &str,
+    attempt_purpose: &str,
+    work_id: u64,
+    epoch: u64,
+    event_ids: &[u64],
+) -> Value {
+    json!({
+        "project_id": args.project_id,
+        "task_id": task_id,
+        "target_version": version,
+        "direction": direction,
+        "input_fingerprint": input_fp,
+        "attempt_purpose": attempt_purpose,
+        "work_id": work_id,
+        "instance_id": args.instance_id,
+        "epoch": epoch,
+        "event_ids": event_ids,
+    })
+}
+
+fn blocker_payload(
+    args: &Args,
+    task_id: &str,
+    version: u64,
+    direction: &str,
+    input_fp: &str,
+    attempt_purpose: &str,
+    work_id: Option<u64>,
+) -> Value {
+    json!({
+        "project_id": args.project_id,
+        "task_id": task_id,
+        "target_version": version,
+        "direction": direction,
+        "input_fingerprint": input_fp,
+        "attempt_purpose": attempt_purpose,
+        "work_id": work_id,
+    })
+}
+
+fn observe_resumed_events(state: &mut LoopState, events: &[Value]) {
+    for event in events {
+        let Some(event_id) = event["event_id"].as_u64() else {
+            continue;
+        };
+        let Some(work_id) = event["work_id"].as_u64() else {
+            continue;
+        };
+        let reopened = matches!(event["kind"].as_str(), Some("resumed" | "reopened"));
+        state.observe_event(event_id, work_id, reopened);
+    }
+}
+
+fn require_write_content_args(args: &Args) -> Result<(), String> {
+    if args.evidence_file.is_some() || args.drill {
+        Ok(())
+    } else {
+        Err(
+            "refusing to publish fixed drill text: pass --evidence-file PATH for a formal submission, or --drill for an explicit drill run"
+                .into(),
+        )
+    }
 }
 
 fn event_matches_claim(event: &Value, pending: &PendingWrite, work_id: Option<u64>) -> bool {
@@ -793,7 +1530,7 @@ async fn reconcile_disk_pending(
             let Some(work_id) = pending.work_id else {
                 return Err("pending claim_exploration has no work_id; refusing new claim".into());
             };
-            let events = fetch_work_events(mcp, work_id).await?;
+            let events = fetch_work_events_all(mcp, work_id, pending.before_event_id).await?;
             let matches: Vec<&Value> = events
                 .iter()
                 .filter(|event| event_matches_claim(event, &pending, Some(work_id)))
@@ -839,9 +1576,7 @@ async fn reconcile_disk_pending(
                 .filter_map(|event| event["event_id"].as_u64())
                 .max()
                 .unwrap_or(event_id);
-            if max_event >= state.cursors.since_id {
-                state.advance_event_cursor(max_event)?;
-            }
+            advance_event_monotonic(state, max_event)?;
             state.save_atomic(state_path)?;
             Ok(Some(receipt))
         }
@@ -852,7 +1587,7 @@ async fn reconcile_disk_pending(
             let epoch = pending
                 .epoch
                 .ok_or("pending handoff missing epoch; pending retained")?;
-            let events = fetch_work_events(mcp, work_id).await?;
+            let events = fetch_work_events_all(mcp, work_id, pending.before_event_id).await?;
             let matches: Vec<&Value> = events
                 .iter()
                 .filter(|event| {
@@ -884,15 +1619,8 @@ async fn reconcile_disk_pending(
             {
                 order.clone()
             } else {
-                let listed = fetch_task_listing(mcp, &binding.task_id, 0).await?;
-                listed["orders"]
-                    .as_array()
-                    .and_then(|items| {
-                        items
-                            .iter()
-                            .find(|order| order["work_id"].as_u64() == Some(work_id))
-                    })
-                    .cloned()
+                fetch_single_order(mcp, &binding.task_id, work_id)
+                    .await?
                     .ok_or("reconciled handoff order missing from task listing")?
             };
             let task_id = pending
@@ -901,7 +1629,7 @@ async fn reconcile_disk_pending(
                 .unwrap_or_else(|| binding.task_id.clone());
             let receipt = LoopReceipt {
                 work_id,
-                task_id,
+                task_id: task_id.clone(),
                 agent_id: args.instance_id.clone(),
                 instance_id: args.instance_id.clone(),
                 epoch,
@@ -909,38 +1637,73 @@ async fn reconcile_disk_pending(
                 result_kind: "handoff".into(),
                 handed_off: true,
             };
-            if !state.reconcile(&receipt) {
+            let mut next_state = state.clone();
+            if !next_state.reconcile(&receipt) {
                 return Err("pending_handoff_reconcile_ambiguous; pending retained".into());
             }
-            state.confirm_handoff_readback(order_after["status"].as_str().unwrap_or("UNKNOWN"))?;
-            state.advance_work_cursor(work_id)?;
+            next_state.confirm_handoff_readback_after_event(
+                order_after["status"].as_str().unwrap_or("UNKNOWN"),
+            )?;
+            advance_work_monotonic(&mut next_state, work_id)?;
             let max_event = events
                 .iter()
                 .filter_map(|event| event["event_id"].as_u64())
                 .max()
                 .unwrap_or(event_id);
-            if max_event >= state.cursors.since_id {
-                state.advance_event_cursor(max_event)?;
+            advance_event_monotonic(&mut next_state, max_event)?;
+
+            // Persist the server E1 ledger receipt and local cache BEFORE
+            // clearing `pending` in state.json so a crash leaves recovery safe.
+            let version = order_after["version"].as_u64().unwrap_or(0);
+            let direction = normalize_direction(order_after["direction"].as_str().unwrap_or(""));
+            let input_fp = sha(&json!({
+                "task_id": task_id,
+                "node": order_after["node_id"],
+                "version": version
+            }));
+            if !args.local_ledger_only {
+                let already_recorded = mcp
+                    .has_server_delivery(&args.project_id, &task_id, work_id, epoch)
+                    .await?;
+                if !already_recorded {
+                    let payload = delivery_payload(
+                        args,
+                        &task_id,
+                        version,
+                        &direction,
+                        &input_fp,
+                        "recovered_handoff",
+                        work_id,
+                        epoch,
+                        &[event_id],
+                    );
+                    if let Err(err) = mcp
+                        .post_json_idempotent("/api/research/closeout/deliveries", &payload)
+                        .await
+                    {
+                        let race_recorded = err.status() == Some(409)
+                            && mcp
+                                .has_server_delivery(&args.project_id, &task_id, work_id, epoch)
+                                .await
+                                .unwrap_or(false);
+                        if !race_recorded {
+                            if matches!(err.status(), Some(404 | 503)) {
+                                return Err(format!(
+                                    "server closeout ledger unavailable during handoff recovery ({err}); enable `research-closeout` or pass --local-ledger-only"
+                                ));
+                            }
+                            return Err(format!(
+                                "server closeout ledger backfill failed during handoff recovery: {err}"
+                            ));
+                        }
+                    }
+                }
             }
-            state.save_atomic(state_path)?;
-            let _guard = LedgerGuard::acquire(ledger_path)?;
-            let mut ledger = SharedLedger::load(ledger_path)?;
-            if !ledger
-                .deliveries
-                .iter()
-                .any(|delivery| delivery.work_id == work_id && delivery.epoch == epoch)
-            {
-                let version = order_after["version"].as_u64().unwrap_or(0);
-                let direction =
-                    normalize_direction(order_after["direction"].as_str().unwrap_or(""));
-                let input_fp = sha(&json!({
-                    "task_id": binding.task_id,
-                    "node": order_after["node_id"],
-                    "version": version
-                }));
-                ledger.record_delivery(Delivery {
+            persist_local_delivery_cache(
+                ledger_path,
+                Delivery {
                     project_id: args.project_id.clone(),
-                    task_id: binding.task_id.clone(),
+                    task_id,
                     target_version: version,
                     direction,
                     input_fingerprint: input_fp,
@@ -952,9 +1715,10 @@ async fn reconcile_disk_pending(
                     event_ids: vec![event_id],
                     status: DELIVERED_PENDING_REVIEW.into(),
                     created_at: now(),
-                })?;
-                ledger.save_atomic(ledger_path)?;
-            }
+                },
+            )?;
+            *state = next_state;
+            state.save_atomic(state_path)?;
             Ok(None)
         }
         other => Err(format!(
@@ -979,41 +1743,172 @@ async fn finish_claim_to_handoff(
     direction: &str,
     input_fp: &str,
     claim_receipt: &LoopReceipt,
+    skip_handoff: bool,
 ) -> Result<Value, String> {
+    let min_reserve = if skip_handoff { 3 } else { 5 };
+    if args.max_calls.saturating_sub(attempts_u32(mcp)) < min_reserve {
+        return Err(format!(
+            "insufficient_call_reserve_to_finish_lease: need>={min_reserve} remaining={}",
+            args.max_calls.saturating_sub(attempts_u32(mcp))
+        ));
+    }
+    if mcp.remaining_time().is_zero() {
+        return Err("time_limit_exhausted_before_finish_lease".into());
+    }
     let context = mcp
         .call(
             "read_exploration_context",
             json!({"work_id": work_id, "agent_id": args.instance_id, "epoch": epoch, "limit": 30}),
         )
         .await?;
-    let (text, evidence) = report(member, work_id, epoch, &context, None);
-    let obs = mcp
-        .call(
-            "publish_exploration",
-            json!({"work_id": work_id, "agent_id": args.instance_id, "epoch": epoch, "category": "observation", "content": text}),
-        )
-        .await?;
-    let obs_id = obs["event_id"].as_u64().ok_or("observation event id")?;
-    let complete = mcp
-        .call(
-            "publish_exploration",
-            json!({"work_id": work_id, "agent_id": args.instance_id, "epoch": epoch, "category": "complete", "content": "CI725 worker complete report; lease remains until handoff"}),
-        )
-        .await?;
-    let complete_id = complete["event_id"].as_u64().ok_or("complete event id")?;
-    let before = mcp
-        .call(
-            "list_exploration",
-            json!({"work_id": work_id, "since_id": 0, "limit": 100}),
-        )
-        .await?;
-    let before_max = before["events"]
-        .as_array()
-        .and_then(|a| a.iter().filter_map(|e| e["event_id"].as_u64()).max())
-        .unwrap_or(complete_id);
-    if before_max >= state.cursors.since_id {
-        state.advance_event_cursor(before_max)?;
+    let content = load_submission_content(args, member, work_id, epoch, &context)?;
+    // Reuse already-published observation/complete events for this (epoch,
+    // instance_id) so recovery never appends duplicate submission events.
+    let existing_events = fetch_work_events_all(mcp, work_id, 0).await?;
+    let existing_obs = existing_events.iter().find_map(|e| {
+        if e["kind"] == "observation"
+            && e["epoch"].as_u64() == Some(epoch)
+            && e["agent"].as_str() == Some(args.instance_id.as_str())
+        {
+            e["event_id"].as_u64()
+        } else {
+            None
+        }
+    });
+    let obs_id = if let Some(id) = existing_obs {
+        id
+    } else {
+        let obs = mcp
+            .call(
+                "publish_exploration",
+                json!({
+                    "work_id": work_id,
+                    "agent_id": args.instance_id,
+                    "epoch": epoch,
+                    "category": "observation",
+                    "content": content.observation,
+                }),
+            )
+            .await?;
+        obs["event_id"].as_u64().ok_or("observation event id")?
+    };
+    let existing_complete = existing_events.iter().find_map(|e| {
+        if e["kind"] == "complete"
+            && e["epoch"].as_u64() == Some(epoch)
+            && e["agent"].as_str() == Some(args.instance_id.as_str())
+        {
+            e["event_id"].as_u64()
+        } else {
+            None
+        }
+    });
+    let complete_id = if let Some(id) = existing_complete {
+        id
+    } else {
+        let complete = mcp
+            .call(
+                "publish_exploration",
+                json!({
+                    "work_id": work_id,
+                    "agent_id": args.instance_id,
+                    "epoch": epoch,
+                    "category": "complete",
+                    "content": content.complete,
+                }),
+            )
+            .await?;
+        complete["event_id"].as_u64().ok_or("complete event id")?
+    };
+    let mut event_ids_set = BTreeSet::new();
+    if claim_receipt.event_id > 0 {
+        event_ids_set.insert(claim_receipt.event_id);
     }
+    event_ids_set.insert(obs_id);
+    event_ids_set.insert(complete_id);
+    let pre_handoff_ids: Vec<u64> = event_ids_set.iter().copied().collect();
+
+    // Record the formal delivery receipt on the server E1 ledger BEFORE
+    // publishing `handoff` (while the lease is still held by this instance).
+    let server_delivery_id = if args.local_ledger_only {
+        None
+    } else {
+        let payload = delivery_payload(
+            args,
+            &binding.task_id,
+            version,
+            direction,
+            input_fp,
+            &args.purpose,
+            work_id,
+            epoch,
+            &pre_handoff_ids,
+        );
+        let reply = mcp.record_server_delivery(&payload).await?;
+        reply
+            .pointer("/delivery/delivery_id")
+            .and_then(Value::as_i64)
+    };
+    trace.record(
+        "server_delivery_recorded",
+        json!({
+            "work_id": work_id,
+            "epoch": epoch,
+            "mode": content.mode,
+            "server_delivery_id": server_delivery_id,
+            "local_ledger_only": args.local_ledger_only,
+        }),
+    );
+
+    if skip_handoff {
+        persist_local_delivery_cache(
+            ledger_path,
+            Delivery {
+                project_id: args.project_id.clone(),
+                task_id: binding.task_id.clone(),
+                target_version: version,
+                direction: direction.to_string(),
+                input_fingerprint: input_fp.to_string(),
+                attempt_purpose: args.purpose.clone(),
+                work_id,
+                member_id: member.to_string(),
+                instance_id: args.instance_id.clone(),
+                epoch,
+                event_ids: pre_handoff_ids,
+                status: DELIVERED_PENDING_REVIEW.into(),
+                created_at: now(),
+            },
+        )?;
+        let max_seen = existing_events
+            .iter()
+            .filter_map(|e| e["event_id"].as_u64())
+            .max()
+            .unwrap_or(0)
+            .max(obs_id)
+            .max(complete_id);
+        advance_event_monotonic(state, max_seen)?;
+        state.save_atomic(state_path)?;
+        return Ok(json!({
+            "work_id": work_id,
+            "epoch": epoch,
+            "mode": content.mode,
+            "handed_off": false,
+            "claim_event": claim_receipt.event_id,
+            "observation_event": obs_id,
+            "complete_event": complete_id,
+            "handoff_event": null,
+            "server_delivery_id": server_delivery_id,
+            "evidence_sha256": content.evidence_sha256,
+        }));
+    }
+
+    let before_events = fetch_work_events_all(mcp, work_id, complete_id.saturating_sub(1)).await?;
+    let before_max = before_events
+        .iter()
+        .filter_map(|e| e["event_id"].as_u64())
+        .max()
+        .unwrap_or(complete_id)
+        .max(complete_id);
+    advance_event_monotonic(state, before_max)?;
     state.mark_pending(PendingWrite {
         kind: "handoff".into(),
         work_id: Some(work_id),
@@ -1034,83 +1929,85 @@ async fn finish_claim_to_handoff(
     let _handoff = mcp
         .call(
             "publish_exploration",
-            json!({"work_id": work_id, "agent_id": args.instance_id, "epoch": epoch, "category": "handoff", "content": "CI725 worker handoff; evidence/source/next step in observation"}),
+            json!({
+                "work_id": work_id,
+                "agent_id": args.instance_id,
+                "epoch": epoch,
+                "category": "handoff",
+                "content": content.handoff,
+            }),
         )
         .await?;
-    let readback = mcp
-        .call(
-            "list_exploration",
-            json!({"work_id": work_id, "since_id": before_max, "limit": 100}),
-        )
-        .await?;
-    let handoff_event = readback["events"]
-        .as_array()
-        .and_then(|a| {
-            a.iter().find(|e| {
-                e["kind"] == "handoff"
-                    && e["epoch"].as_u64() == Some(epoch)
-                    && e["agent"].as_str() == Some(args.instance_id.as_str())
-            })
+    let readback_events = fetch_work_events_all(mcp, work_id, before_max).await?;
+    let handoff_event = readback_events
+        .iter()
+        .find(|e| {
+            e["kind"] == "handoff"
+                && e["epoch"].as_u64() == Some(epoch)
+                && e["agent"].as_str() == Some(args.instance_id.as_str())
         })
         .cloned()
         .ok_or("handoff readback missing")?;
+    let handoff_event_id = handoff_event["event_id"]
+        .as_u64()
+        .ok_or("handoff event id")?;
     let handoff_receipt = LoopReceipt {
         work_id,
         task_id: binding.task_id.clone(),
         agent_id: args.instance_id.clone(),
         instance_id: args.instance_id.clone(),
         epoch,
-        event_id: handoff_event["event_id"]
-            .as_u64()
-            .ok_or("handoff event id")?,
+        event_id: handoff_event_id,
         result_kind: "handoff".into(),
         handed_off: true,
     };
-    if !state.reconcile(&handoff_receipt) {
+    let mut next_state = state.clone();
+    if !next_state.reconcile(&handoff_receipt) {
         return Err("handoff pending not reconciled".into());
     }
-    let orders_after = fetch_task_listing(mcp, &binding.task_id, 0).await?;
-    let order_after = orders_after["orders"]
-        .as_array()
-        .and_then(|a| a.iter().find(|o| o["work_id"].as_u64() == Some(work_id)))
-        .cloned()
+    let order_after = fetch_single_order(mcp, &binding.task_id, work_id)
+        .await?
         .ok_or("order missing after handoff")?;
-    state.confirm_handoff_readback(order_after["status"].as_str().unwrap_or("UNKNOWN"))?;
-    state.advance_work_cursor(work_id)?;
-    state.advance_event_cursor(handoff_receipt.event_id)?;
+    next_state.confirm_handoff_readback_after_event(
+        order_after["status"].as_str().unwrap_or("UNKNOWN"),
+    )?;
+    advance_work_monotonic(&mut next_state, work_id)?;
+    advance_event_monotonic(&mut next_state, handoff_receipt.event_id)?;
+
+    // Write local ledger cache BEFORE clearing `pending` in state.json.
+    event_ids_set.insert(handoff_event_id);
+    persist_local_delivery_cache(
+        ledger_path,
+        Delivery {
+            project_id: args.project_id.clone(),
+            task_id: binding.task_id.clone(),
+            target_version: version,
+            direction: direction.to_string(),
+            input_fingerprint: input_fp.to_string(),
+            attempt_purpose: args.purpose.clone(),
+            work_id,
+            member_id: member.to_string(),
+            instance_id: args.instance_id.clone(),
+            epoch,
+            event_ids: event_ids_set.into_iter().collect(),
+            status: DELIVERED_PENDING_REVIEW.into(),
+            created_at: now(),
+        },
+    )?;
+    *state = next_state;
     state.save_atomic(state_path)?;
-    let _guard = LedgerGuard::acquire(ledger_path)?;
-    let mut ledger = SharedLedger::load(ledger_path)?;
-    ledger.record_delivery(Delivery {
-        project_id: args.project_id.clone(),
-        task_id: binding.task_id.clone(),
-        target_version: version,
-        direction: direction.to_string(),
-        input_fingerprint: input_fp.to_string(),
-        attempt_purpose: args.purpose.clone(),
-        work_id,
-        member_id: member.to_string(),
-        instance_id: args.instance_id.clone(),
-        epoch,
-        event_ids: vec![
-            claim_receipt.event_id,
-            obs_id,
-            complete_id,
-            handoff_receipt.event_id,
-        ],
-        status: DELIVERED_PENDING_REVIEW.into(),
-        created_at: now(),
-    })?;
-    ledger.save_atomic(ledger_path)?;
     Ok(json!({
         "work_id": work_id,
         "epoch": epoch,
+        "mode": content.mode,
+        "handed_off": true,
         "claim_event": claim_receipt.event_id,
         "observation_event": obs_id,
         "complete_event": complete_id,
         "handoff_event": handoff_receipt.event_id,
+        "server_delivery_id": server_delivery_id,
         "status_after_handoff": order_after["status"],
-        "evidence_sha256": evidence
+        "evidence_sha256": content.evidence_sha256,
     }))
 }
 
@@ -1141,7 +2038,9 @@ async fn run_remote(args: &Args) -> Result<Value, String> {
         ));
     }
     let binding = resolve_binding(&mcp, args).await?;
-    let (state_path, ledger_path) = state_and_ledger_paths(args)?;
+    let wants_write = matches!(args.command.as_str(), "pause" | "resume" | "inbox" | "ack")
+        || (args.allow_write && matches!(args.command.as_str(), "once" | "run" | "submit"));
+    let (state_path, ledger_path) = state_and_ledger_paths(args, wants_write)?;
     let state_dir = state_path.parent().unwrap_or(Path::new("."));
     let paused_marker = state_dir.join("paused");
     match args.command.as_str() {
@@ -1156,86 +2055,63 @@ async fn run_remote(args: &Args) -> Result<Value, String> {
         _ => {}
     }
     let scope = build_scope(&mcp.base, &member, args, &binding.project, &binding.task_id);
-    let listed = mcp
-        .call(
-            "list_exploration",
-            json!({"task_id": binding.task_id, "after_work_id": 0, "since_id": 0, "limit": 100}),
-        )
-        .await?;
-    let orders = listed["orders"].as_array().cloned().unwrap_or_default();
-    let events = listed["events"].as_array().cloned().unwrap_or_default();
-    let host_active_lease = orders
-        .iter()
-        .any(|o| o["status"] == "LEASED" && o["operator"] == member.as_str());
-    if args.command == "preflight" {
-        let tools = mcp.tools().await?;
-        return Ok(json!({
-            "ok": true, "read_only": true, "member": member, "instance_id": args.instance_id,
-            "project_id": args.project_id, "task_id": binding.task_id, "project_status": binding.project["status"],
-            "binding_status": binding.project["binding_status"], "project_version": binding.project["version"],
-            "allowed_work_types": binding.project["task_bindings"][0]["allowed_work_types"],
-            "node_scope": binding.project["task_bindings"][0]["node_scope"],
-            "max_concurrent": binding.max_concurrent, "paused": paused_marker.exists(),
-            "tools_visible": tools.len(), "has_claim_exploration": tools.iter().any(|t| t=="claim_exploration"),
-            "orders_open": orders.iter().filter(|o| o["status"]=="OPEN").count(),
-            "host_active_lease": host_active_lease, "budget": budget(args)?, "write_opt_in": args.allow_write,
-            "claimable_count": null, "work_count_status": "unknown_until_claim_checks",
-        }));
-    }
-    if args.command == "discover" {
-        let ledger_guard = LedgerGuard::acquire(&ledger_path)?;
-        let ledger = SharedLedger::load(&ledger_path)?;
-        drop(ledger_guard);
-        let rows: Vec<Value> = orders.iter().map(|o| {
-            let direction = normalize_direction(o["direction"].as_str().unwrap_or(""));
-            let version = o["version"].as_u64().unwrap_or(0);
-            let input_fp = sha(&json!({"task_id": binding.task_id, "node": o["node_id"], "version": version}));
-            let blocker = ledger.delivery_blocker(&args.project_id, &binding.task_id, version, &direction, &input_fp, &args.purpose, o["work_id"].as_u64());
-            let reason: Option<String> = if paused_marker.exists() {
-                Some("paused".to_string())
-            } else if o["status"] != "OPEN" {
-                Some("not_open".to_string())
-            } else if o.get("assigned_to").is_some_and(|v| !v.is_null() && v != member.as_str()) {
-                Some("assigned_to_another_member".to_string())
-            } else {
-                blocker
-            };
-            json!({"work_id": o["work_id"], "status": o["status"], "direction": direction, "version": version, "node_id": o["node_id"], "claimable": reason.is_none(), "reason": reason})
-        }).collect();
-        return Ok(
-            json!({"ok": true, "read_only": true, "member": member, "instance_id": args.instance_id, "task_id": binding.task_id, "paused": paused_marker.exists(), "orders": rows}),
-        );
-    }
     if args.command == "export" {
-        let state = if state_path.exists() {
-            Some(LoopState::load_for(&state_path, &scope)?)
-        } else {
-            None
-        };
+        let state = read_state_readonly(&state_path, &scope)?;
         let ledger = SharedLedger::load(&ledger_path)?;
-        return Ok(
-            json!({"ok": true, "state": state.map(|s| pm_service::research_loop::preview_output(&s)), "deliveries": ledger.deliveries, "inbox_pending": ledger.inbox.iter().filter(|i| i.status != "acked").count(), "aux": ledger.aux.iter().map(|a| json!({"aux_id":a.aux_id,"state":a.state})).collect::<Vec<_>>()}),
-        );
+        return Ok(json!({
+            "ok": true,
+            "read_only": true,
+            "state": state.map(|s| pm_service::research_loop::preview_output(&s)),
+            "deliveries": ledger.deliveries,
+            "inbox_pending": ledger.inbox.iter().filter(|i| i.status != "acked").count(),
+            "aux": ledger.aux.iter().map(|a| json!({"aux_id": a.aux_id, "state": a.state})).collect::<Vec<_>>()
+        }));
     }
     if args.command == "inbox" {
         let _guard = LedgerGuard::acquire(&ledger_path)?;
         let mut ledger = SharedLedger::load(&ledger_path)?;
+        let start_since_id = ledger
+            .inbox
+            .iter()
+            .filter(|i| i.recipient_member == member && i.recipient_instance == args.instance_id)
+            .map(|i| i.event_id)
+            .max()
+            .unwrap_or(0);
+        let (_, inbox_events) = fetch_task_listing_all(
+            &mcp,
+            &binding.task_id,
+            i64::MAX as u64,
+            start_since_id,
+            true,
+        )
+        .await?;
+        let ts = now();
         let added = ledger.ingest_events(
             &member,
             &args.instance_id,
             0,
-            &events,
-            now(),
-            Some(now() + 300),
+            &inbox_events,
+            ts,
+            Some(ts.saturating_add(300)),
         );
+        let escalated = ledger.escalate_due(ts);
         ledger.save_atomic(&ledger_path)?;
         let pending: Vec<_> = ledger
             .inbox
             .iter()
-            .filter(|i| i.recipient_member == member && i.status != "acked")
+            .filter(|i| {
+                i.recipient_member == member
+                    && i.recipient_instance == args.instance_id
+                    && i.status != "acked"
+            })
             .cloned()
             .collect();
-        return Ok(json!({"ok": true, "added": added, "pending": pending}));
+        return Ok(json!({
+            "ok": true,
+            "added": added,
+            "escalated": escalated,
+            "pending": pending
+        }));
     }
     if args.command == "ack" {
         let event_id = args.event_id.ok_or("--event-id required for ack")?;
@@ -1245,13 +2121,375 @@ async fn run_remote(args: &Args) -> Result<Value, String> {
         ledger.save_atomic(&ledger_path)?;
         return Ok(json!({"ok": ok, "event_id": event_id}));
     }
+    let (orders, events) = fetch_task_listing_all(&mcp, &binding.task_id, 0, 0, false).await?;
+    let host_active_lease = orders
+        .iter()
+        .any(|o| o["status"] == "LEASED" && o["operator"] == member.as_str());
+    if args.command == "preflight" {
+        let tools = mcp.tools().await?;
+        return Ok(json!({
+            "ok": true, "read_only": true, "member": member, "instance_id": args.instance_id,
+            "project_id": args.project_id, "task_id": binding.task_id, "project_status": binding.project["status"],
+            "binding_status": binding.project["binding_status"], "project_version": binding.project["version"],
+            "allowed_work_types": binding.allowed_work_types,
+            "node_scope": binding.node_scope,
+            "max_concurrent": binding.max_concurrent, "paused": paused_marker.exists(),
+            "tools_visible": tools.len(), "has_claim_exploration": tools.iter().any(|t| t=="claim_exploration"),
+            "orders_open": orders.iter().filter(|o| o["status"]=="OPEN").count(),
+            "host_active_lease": host_active_lease, "budget": budget(args)?,
+            "max_calls": args.max_calls, "max_minutes": args.max_minutes,
+            "write_opt_in": args.allow_write,
+            "local_ledger_only": args.local_ledger_only,
+            "claimable_count": null, "work_count_status": "unknown_until_claim_checks",
+        }));
+    }
+    if args.command == "discover" {
+        let ledger = SharedLedger::load(&ledger_path)?;
+        let mut rows: Vec<Value> = Vec::with_capacity(orders.len());
+        for o in &orders {
+            let direction = normalize_direction(o["direction"].as_str().unwrap_or(""));
+            let version = o["version"].as_u64().unwrap_or(0);
+            let input_fp =
+                sha(&json!({"task_id": binding.task_id, "node": o["node_id"], "version": version}));
+            let reason: Option<String> = if paused_marker.exists() {
+                Some("paused".to_string())
+            } else if o["status"] != "OPEN" {
+                Some("not_open".to_string())
+            } else if o
+                .get("assigned_to")
+                .is_some_and(|v| !v.is_null() && v != member.as_str())
+            {
+                Some("assigned_to_another_member".to_string())
+            } else if let Some(local) = ledger.delivery_blocker(
+                &args.project_id,
+                &binding.task_id,
+                version,
+                &direction,
+                &input_fp,
+                &args.purpose,
+                o["work_id"].as_u64(),
+            ) {
+                Some(local)
+            } else if !args.local_ledger_only {
+                if mcp.attempts() < u64::from(args.max_calls) && !mcp.remaining_time().is_zero() {
+                    let payload = blocker_payload(
+                        args,
+                        &binding.task_id,
+                        version,
+                        &direction,
+                        &input_fp,
+                        &args.purpose,
+                        o["work_id"].as_u64(),
+                    );
+                    mcp.check_server_blocker(&payload).await?
+                } else {
+                    Some("server_blocker_unchecked_budget".to_string())
+                }
+            } else {
+                None
+            };
+            rows.push(json!({
+                "work_id": o["work_id"],
+                "status": o["status"],
+                "direction": direction,
+                "version": version,
+                "node_id": o["node_id"],
+                "claimable": reason.is_none(),
+                "reason": reason
+            }));
+        }
+        return Ok(json!({
+            "ok": true,
+            "read_only": true,
+            "member": member,
+            "instance_id": args.instance_id,
+            "task_id": binding.task_id,
+            "paused": paused_marker.exists(),
+            "orders": rows
+        }));
+    }
+    if args.command == "submit" {
+        let work_id = args.work_id.ok_or("--work-id is required for submit")?;
+        let epoch = args
+            .epoch
+            .filter(|e| *e > 0)
+            .ok_or("--epoch (positive integer) is required for submit")?;
+        let order = if let Some(found) = orders
+            .iter()
+            .find(|o| o["work_id"].as_u64() == Some(work_id))
+        {
+            found.clone()
+        } else {
+            fetch_single_order(&mcp, &binding.task_id, work_id)
+                .await?
+                .ok_or_else(|| format!("work order {work_id} not found"))?
+        };
+        if let Some(order_task) = order.get("task_id").and_then(Value::as_str) {
+            if order_task != binding.task_id {
+                return Err(format!(
+                    "work order {work_id} belongs to task {order_task}, not {}",
+                    binding.task_id
+                ));
+            }
+        }
+        if order["status"] != "LEASED" {
+            return Err(format!(
+                "work order {work_id} is not LEASED (status={})",
+                order["status"]
+            ));
+        }
+        if order["operator"].as_str() != Some(member.as_str()) {
+            return Err(format!(
+                "work order {work_id} lease is not owned by member {member}"
+            ));
+        }
+        let holder_agent = order
+            .get("agent")
+            .or_else(|| order.get("agent_id"))
+            .and_then(Value::as_str);
+        if holder_agent != Some(args.instance_id.as_str()) {
+            return Err(format!(
+                "work order {work_id} lease agent {holder_agent:?} does not match --instance-id {}",
+                args.instance_id
+            ));
+        }
+        if order["epoch"].as_u64() != Some(epoch) {
+            return Err(format!(
+                "work order {work_id} epoch {} does not match --epoch {epoch}",
+                order["epoch"]
+            ));
+        }
+        let version = order["version"].as_u64().unwrap_or(0);
+        let direction = normalize_direction(order["direction"].as_str().unwrap_or(""));
+        let input_fp =
+            sha(&json!({"task_id": binding.task_id, "node": order["node_id"], "version": version}));
+        if !args.allow_write {
+            return Ok(json!({
+                "ok": true,
+                "read_only": true,
+                "would_submit": true,
+                "work_id": work_id,
+                "epoch": epoch,
+                "task_id": binding.task_id,
+                "version": version,
+                "direction": direction,
+                "no_handoff": args.no_handoff,
+                "has_evidence_file": args.evidence_file.is_some(),
+                "drill": args.drill,
+                "local_ledger_only": args.local_ledger_only,
+                "calls_used_this_invocation": mcp.attempts(),
+            }));
+        }
+        require_write_content_args(args)?;
+        if paused_marker.exists() {
+            return Ok(json!({"ok": true, "stopped": "paused", "submitted": false}));
+        }
+        let _state_lock = StateLock::acquire_with_timeout(&state_path, Duration::from_secs(2))?;
+        let mut state = match read_state_readonly(&state_path, &scope)? {
+            Some(existing) => existing,
+            None => LoopState::new(scope.clone())?,
+        };
+        if state.pending.is_some() {
+            let _ = reconcile_disk_pending(
+                &mcp,
+                args,
+                &binding,
+                &mut state,
+                &state_path,
+                &ledger_path,
+                &orders,
+            )
+            .await?;
+        }
+        let work_events = fetch_work_events_all(&mcp, work_id, 0).await?;
+        let claimed_event = work_events
+            .iter()
+            .rev()
+            .find(|e| {
+                e["kind"] == "claimed"
+                    && e["epoch"].as_u64() == Some(epoch)
+                    && e["agent"].as_str() == Some(args.instance_id.as_str())
+            })
+            .cloned()
+            .ok_or("active lease claimed event missing on server")?;
+        let claim_receipt = LoopReceipt {
+            work_id,
+            task_id: binding.task_id.clone(),
+            agent_id: args.instance_id.clone(),
+            instance_id: args.instance_id.clone(),
+            epoch,
+            event_id: claimed_event["event_id"]
+                .as_u64()
+                .ok_or("active lease claimed event missing event_id")?,
+            result_kind: "claimed".into(),
+            handed_off: false,
+        };
+        let lease_key = format!("{work_id}:{}:{epoch}", args.instance_id);
+        if !state.counted_leases.contains(&lease_key) {
+            state.record_receipt(&claim_receipt)?;
+        }
+        let item = finish_claim_to_handoff(
+            &mcp,
+            args,
+            &binding,
+            &member,
+            &mut state,
+            &state_path,
+            &ledger_path,
+            &trace,
+            work_id,
+            epoch,
+            version,
+            &direction,
+            &input_fp,
+            &claim_receipt,
+            args.no_handoff,
+        )
+        .await?;
+        return Ok(json!({
+            "ok": true,
+            "read_only": false,
+            "submitted": true,
+            "member": member,
+            "instance_id": args.instance_id,
+            "task_id": binding.task_id,
+            "item": item,
+            "calls_used_this_invocation": mcp.attempts(),
+        }));
+    }
     if !matches!(args.command.as_str(), "once" | "run") {
         return Err(format!("unknown command {}", args.command));
     }
     if paused_marker.exists() {
         return Ok(json!({"ok": true, "stopped": "paused", "claims": 0}));
     }
-    let _state_lock = StateLock::acquire(&state_path)?;
+    if !args.allow_write {
+        let state_opt = read_state_readonly(&state_path, &scope)?;
+        if let Some(pending) = state_opt.as_ref().and_then(|s| s.pending.as_ref()) {
+            return Ok(json!({
+                "ok": true,
+                "read_only": true,
+                "stopped": "pending_write_present_read_only",
+                "member": member,
+                "instance_id": args.instance_id,
+                "task_id": binding.task_id,
+                "pending_kind": pending.kind,
+                "pending_work_id": pending.work_id,
+                "claims": 0,
+                "calls_used_this_invocation": mcp.attempts(),
+            }));
+        }
+        if host_active_lease {
+            let active = orders
+                .iter()
+                .find(|o| o["status"] == "LEASED" && o["operator"] == member.as_str());
+            return Ok(json!({
+                "ok": true,
+                "read_only": true,
+                "stopped": "active_lease_present_read_only",
+                "member": member,
+                "instance_id": args.instance_id,
+                "task_id": binding.task_id,
+                "active_work_id": active.and_then(|o| o["work_id"].as_u64()),
+                "active_epoch": active.and_then(|o| o["epoch"].as_u64()),
+                "claims": 0,
+                "calls_used_this_invocation": mcp.attempts(),
+            }));
+        }
+        let after_work_id = state_opt.as_ref().map_or(0, |s| s.cursors.after_work_id);
+        let reopened: Vec<u64> = state_opt
+            .as_ref()
+            .map(|s| s.reopened_work_ids.clone())
+            .unwrap_or_default();
+        let ledger = SharedLedger::load(&ledger_path)?;
+        let mut planned: Option<Value> = None;
+        let mut block_reason: Option<String> = None;
+        let mut candidates: Vec<Value> = Vec::new();
+        let mut seen_ids: BTreeSet<u64> = BTreeSet::new();
+        for wid in reopened {
+            if let Some(o) = orders.iter().find(|o| o["work_id"].as_u64() == Some(wid)) {
+                if seen_ids.insert(wid) {
+                    candidates.push(o.clone());
+                }
+            }
+        }
+        for o in &orders {
+            let Some(wid) = o["work_id"].as_u64() else {
+                continue;
+            };
+            if wid > after_work_id && seen_ids.insert(wid) {
+                candidates.push(o.clone());
+            }
+        }
+        for order in &candidates {
+            if order["status"] != "OPEN" {
+                continue;
+            }
+            if order
+                .get("assigned_to")
+                .is_some_and(|v| !v.is_null() && v != member.as_str())
+            {
+                continue;
+            }
+            let direction = normalize_direction(order["direction"].as_str().unwrap_or(""));
+            let version = order["version"].as_u64().unwrap_or(0);
+            let input_fp = sha(
+                &json!({"task_id": binding.task_id, "node": order["node_id"], "version": version}),
+            );
+            if let Some(block) = ledger.delivery_blocker(
+                &args.project_id,
+                &binding.task_id,
+                version,
+                &direction,
+                &input_fp,
+                &args.purpose,
+                order["work_id"].as_u64(),
+            ) {
+                block_reason = Some(block);
+                continue;
+            }
+            if !args.local_ledger_only {
+                let payload = blocker_payload(
+                    args,
+                    &binding.task_id,
+                    version,
+                    &direction,
+                    &input_fp,
+                    &args.purpose,
+                    order["work_id"].as_u64(),
+                );
+                if let Some(block) = mcp.check_server_blocker(&payload).await? {
+                    block_reason = Some(block);
+                    continue;
+                }
+            }
+            planned = Some(json!({
+                "work_id": order["work_id"],
+                "direction": direction,
+                "planned": true
+            }));
+            break;
+        }
+        let stop_reason = if planned.is_some() {
+            "read_only_would_claim".to_string()
+        } else {
+            block_reason.unwrap_or_else(|| "no_eligible_order".to_string())
+        };
+        return Ok(json!({
+            "ok": true,
+            "read_only": true,
+            "member": member,
+            "instance_id": args.instance_id,
+            "task_id": binding.task_id,
+            "claimed": 0,
+            "recovered_leases": 0,
+            "stop_reason": stop_reason,
+            "calls_used_this_invocation": mcp.attempts(),
+            "items": planned.into_iter().collect::<Vec<_>>(),
+        }));
+    }
+    require_write_content_args(args)?;
+    let _state_lock = StateLock::acquire_with_timeout(&state_path, Duration::from_secs(2))?;
     let mut state = load_state_for_run(
         &state_path,
         &scope,
@@ -1259,11 +2497,12 @@ async fn run_remote(args: &Args) -> Result<Value, String> {
         &args.instance_id,
         host_active_lease,
     )?;
+    observe_resumed_events(&mut state, &events);
     let max_items = args.max_items;
-    let mut claimed = 0;
+    let mut claimed = 0u32;
     let mut recovered_leases = 0usize;
     let mut trace_rows = Vec::new();
-    let mut stop_reason = "max_items_or_budget".to_string();
+    let stop_reason: String;
     let mut recorded_calls = 0u64;
     let mut recorded_elapsed = 0u64;
     sync_attempts(&mut state, &mcp, &mut recorded_calls);
@@ -1321,9 +2560,9 @@ async fn run_remote(args: &Args) -> Result<Value, String> {
             if state.status == "handed_off" {
                 return Err("host_active_lease_but_state_handed_off_requires_manual_review".into());
             }
-            let events = fetch_work_events(&mcp, work_id).await?;
+            let work_events = fetch_work_events_all(&mcp, work_id, 0).await?;
             sync_attempts(&mut state, &mcp, &mut recorded_calls);
-            let claimed = events
+            let claimed_ev = work_events
                 .iter()
                 .rev()
                 .find(|event| {
@@ -1344,7 +2583,7 @@ async fn run_remote(args: &Args) -> Result<Value, String> {
                 agent_id: args.instance_id.clone(),
                 instance_id: args.instance_id.clone(),
                 epoch,
-                event_id: claimed["event_id"]
+                event_id: claimed_ev["event_id"]
                     .as_u64()
                     .ok_or("active lease claimed event missing event_id")?,
                 result_kind: "claimed".into(),
@@ -1368,20 +2607,6 @@ async fn run_remote(args: &Args) -> Result<Value, String> {
         let epoch = order["epoch"]
             .as_u64()
             .ok_or("active lease order missing epoch")?;
-        if !args.allow_write {
-            sync_attempts(&mut state, &mcp, &mut recorded_calls);
-            sync_elapsed(&mut state, started, &mut recorded_elapsed);
-            state.save_atomic(&state_path)?;
-            return Ok(json!({
-                "ok": true, "read_only": true, "stopped": "active_lease_reconciled_read_only",
-                "member": member, "instance_id": args.instance_id, "task_id": binding.task_id,
-                "reconciled_work_id": work_id, "reconciled_epoch": epoch,
-                "claims": 0, "stop_reason": "active_lease_reconciled_read_only",
-                "status": state.status, "pending_write": null,
-                "work_items_started": state.counters.work_items_started,
-                "calls_used_this_invocation": mcp.attempts()
-            }));
-        }
         let version = order["version"].as_u64().unwrap_or(0);
         let direction = normalize_direction(order["direction"].as_str().unwrap_or(""));
         let input_fp =
@@ -1401,6 +2626,7 @@ async fn run_remote(args: &Args) -> Result<Value, String> {
             &direction,
             &input_fp,
             &claim_receipt,
+            false,
         )
         .await?;
         recovered_leases += 1;
@@ -1411,10 +2637,12 @@ async fn run_remote(args: &Args) -> Result<Value, String> {
             "item_done",
             json!({
                 "recovered": true, "work_id": work_id, "epoch": epoch,
+                "mode": item["mode"],
                 "claim_event": claim_receipt.event_id,
                 "observation_event": item["observation_event"],
                 "complete_event": item["complete_event"],
                 "handoff_event": item["handoff_event"],
+                "server_delivery_id": item["server_delivery_id"],
                 "status_after_handoff": item["status_after_handoff"],
                 "evidence_sha256": item["evidence_sha256"],
                 "work_items_counted": state.counters.work_items_started,
@@ -1423,17 +2651,19 @@ async fn run_remote(args: &Args) -> Result<Value, String> {
         );
         trace_rows.push(json!({
             "work_id": work_id, "direction": direction, "epoch": epoch,
+            "mode": item["mode"],
+            "server_delivery_id": item["server_delivery_id"],
             "evidence_sha256": item["evidence_sha256"], "recovered": true
         }));
     }
-    for _ in 0..max_items {
+    loop {
         if paused_marker.exists() {
             stop_reason = "paused".into();
             break;
         }
         sync_attempts(&mut state, &mcp, &mut recorded_calls);
         sync_elapsed(&mut state, started, &mut recorded_elapsed);
-        if state.counters.work_items_started >= args.max_items {
+        if claimed >= max_items {
             stop_reason = "max_items_reached".into();
             break;
         }
@@ -1446,25 +2676,77 @@ async fn run_remote(args: &Args) -> Result<Value, String> {
             stop_reason = "time_below_claim_reserve".into();
             break;
         }
-        // refresh after every item
-        let listed = mcp.call("list_exploration", json!({"task_id": binding.task_id, "after_work_id": state.cursors.after_work_id, "since_id": 0, "limit": 100})).await
-            .map_err(|e| format!("list_exploration: {e}"))?;
+        // refresh after every item (paginated, plus any newly reopened events)
+        let (page_orders, page_events) = fetch_task_listing_all(
+            &mcp,
+            &binding.task_id,
+            state.cursors.after_work_id,
+            state.cursors.since_id,
+            true,
+        )
+        .await?;
+        observe_resumed_events(&mut state, &page_events);
+        let max_task_event = page_events
+            .iter()
+            .filter_map(|e| e["event_id"].as_u64())
+            .max()
+            .unwrap_or(0)
+            .max(state.cursors.since_id);
         sync_attempts(&mut state, &mcp, &mut recorded_calls);
         state.save_atomic(&state_path)?;
-        let orders = listed["orders"].as_array().cloned().unwrap_or_default();
+        let reopened_ids: Vec<u64> = state.reopened_work_ids.clone();
+        let reopened_set: BTreeSet<u64> = reopened_ids.iter().copied().collect();
+        let mut candidates: Vec<Value> = Vec::new();
+        let mut seen_ids: BTreeSet<u64> = BTreeSet::new();
+        for wid in reopened_ids {
+            if !seen_ids.insert(wid) {
+                continue;
+            }
+            if let Some(o) = page_orders
+                .iter()
+                .find(|o| o["work_id"].as_u64() == Some(wid))
+            {
+                candidates.push(o.clone());
+            } else if let Some(o) = fetch_single_order(&mcp, &binding.task_id, wid).await? {
+                candidates.push(o);
+            } else {
+                state.take_reopened_work(wid);
+            }
+        }
+        for order in page_orders {
+            if let Some(wid) = order["work_id"].as_u64() {
+                if seen_ids.insert(wid) {
+                    candidates.push(order);
+                }
+            }
+        }
         let ledger_guard = LedgerGuard::acquire(&ledger_path)?;
         let ledger = SharedLedger::load(&ledger_path)?;
         drop(ledger_guard);
         let mut chosen: Option<(Value, String, String)> = None;
         let mut block_reason: Option<String> = None;
-        for order in &orders {
+        for order in &candidates {
+            let Some(wid) = order["work_id"].as_u64() else {
+                continue;
+            };
             if order["status"] != "OPEN" {
+                if reopened_set.contains(&wid)
+                    && matches!(
+                        order["status"].as_str(),
+                        Some("CLOSED" | "ADOPTED" | "COMPLETED" | "CANCELLED")
+                    )
+                {
+                    state.take_reopened_work(wid);
+                }
                 continue;
             }
             if order
                 .get("assigned_to")
                 .is_some_and(|v| !v.is_null() && v != member.as_str())
             {
+                if reopened_set.contains(&wid) {
+                    state.take_reopened_work(wid);
+                }
                 continue;
             }
             let direction = normalize_direction(order["direction"].as_str().unwrap_or(""));
@@ -1479,24 +2761,35 @@ async fn run_remote(args: &Args) -> Result<Value, String> {
                 &direction,
                 &input_fp,
                 &args.purpose,
-                order["work_id"].as_u64(),
+                Some(wid),
             ) {
                 block_reason = Some(block);
                 continue;
+            }
+            if !args.local_ledger_only {
+                let payload = blocker_payload(
+                    args,
+                    &binding.task_id,
+                    version,
+                    &direction,
+                    &input_fp,
+                    &args.purpose,
+                    Some(wid),
+                );
+                if let Some(block) = mcp.check_server_blocker(&payload).await? {
+                    block_reason = Some(block);
+                    continue;
+                }
             }
             chosen = Some((order.clone(), direction, input_fp));
             break;
         }
         let Some((order, direction, input_fp)) = chosen else {
+            advance_event_monotonic(&mut state, max_task_event)?;
             stop_reason = block_reason.unwrap_or_else(|| "no_eligible_order".into());
             break;
         };
         let work_id = order["work_id"].as_u64().ok_or("order missing work_id")?;
-        if !args.allow_write {
-            stop_reason = "read_only_would_claim".into();
-            trace_rows.push(json!({"work_id": work_id, "direction": direction, "planned": true}));
-            break;
-        }
         sync_attempts(&mut state, &mcp, &mut recorded_calls);
         sync_elapsed(&mut state, started, &mut recorded_elapsed);
         if !claim_call_reserve_ok(attempts_u32(&mcp), args.max_calls) {
@@ -1508,6 +2801,14 @@ async fn run_remote(args: &Args) -> Result<Value, String> {
             break;
         }
         let version = order["version"].as_u64().unwrap_or(0);
+        let pre_claim_work_events =
+            fetch_work_events_all(&mcp, work_id, state.cursors.since_id).await?;
+        let max_work_event = pre_claim_work_events
+            .iter()
+            .filter_map(|e| e["event_id"].as_u64())
+            .max()
+            .unwrap_or(0);
+        let before_event_id = max_task_event.max(max_work_event);
         // Persist a pending claim record before the write.
         let mut pending_state = state.clone();
         pending_state.mark_pending(PendingWrite {
@@ -1518,7 +2819,7 @@ async fn run_remote(args: &Args) -> Result<Value, String> {
             epoch: None,
             request_id: format!("claim-{work_id}-{}", now()),
             expected_marker: "claimed".into(),
-            before_event_id: pending_state.cursors.since_id,
+            before_event_id,
             created_at: now(),
             attempts: 1,
         });
@@ -1528,20 +2829,34 @@ async fn run_remote(args: &Args) -> Result<Value, String> {
             "claim_attempt",
             json!({"work_id": work_id, "attempt": 1, "purpose": args.purpose}),
         );
-        let claim = mcp.call("claim_exploration", json!({"work_id": work_id, "agent_id": args.instance_id, "available_minutes": 30, "model_id": args.model_id, "harness": HARNESS})).await
-            .map_err(|e| format!("claim_exploration: {e}"))?;
+        let claim = match mcp
+            .call_mcp(
+                "claim_exploration",
+                json!({
+                    "work_id": work_id,
+                    "agent_id": args.instance_id,
+                    "available_minutes": 30,
+                    "model_id": args.model_id,
+                    "harness": HARNESS,
+                }),
+            )
+            .await
+        {
+            Ok(claim) => claim,
+            Err(err) if err.is_deterministic_rejection() => {
+                // Server definitively refused the claim; clear `pending` so the
+                // worker does not deadlock waiting for a non-existent lease.
+                state.pending = None;
+                state.save_atomic(&state_path)?;
+                return Err(format!("claim_exploration rejected: {err}"));
+            }
+            Err(err) => {
+                return Err(format!("claim_exploration: {err}"));
+            }
+        };
         let epoch = claim["epoch"].as_u64().ok_or("claim missing epoch")?;
         state = LoopState::load_for(&state_path, &scope)?; // still pending; reconcile below
-        let listed_work = mcp
-            .call(
-                "list_exploration",
-                json!({"work_id": work_id, "since_id": 0, "limit": 100}),
-            )
-            .await?;
-        let work_events = listed_work["events"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
+        let work_events = fetch_work_events_all(&mcp, work_id, before_event_id).await?;
         let claimed_event = work_events
             .iter()
             .find(|e| {
@@ -1551,27 +2866,31 @@ async fn run_remote(args: &Args) -> Result<Value, String> {
             })
             .cloned()
             .ok_or("claimed event not found")?;
+        let claim_event_id = claimed_event["event_id"]
+            .as_u64()
+            .ok_or("claimed event id")?;
         let claim_receipt = LoopReceipt {
             work_id,
             task_id: binding.task_id.clone(),
             agent_id: args.instance_id.clone(),
             instance_id: args.instance_id.clone(),
             epoch,
-            event_id: claimed_event["event_id"]
-                .as_u64()
-                .ok_or("claimed event id")?,
+            event_id: claim_event_id,
             result_kind: "claimed".into(),
             handed_off: false,
         };
-        state.reconcile(&claim_receipt);
+        if !state.reconcile(&claim_receipt) {
+            return Err("claim pending reconciliation failed; pending retained".into());
+        }
+        state.take_reopened_work(work_id);
         state.record_receipt(&claim_receipt)?;
-        state.advance_event_cursor(
-            work_events
-                .iter()
-                .filter_map(|e| e["event_id"].as_u64())
-                .max()
-                .unwrap_or(0),
-        )?;
+        let max_ev = work_events
+            .iter()
+            .filter_map(|e| e["event_id"].as_u64())
+            .max()
+            .unwrap_or(claim_event_id)
+            .max(before_event_id);
+        advance_event_monotonic(&mut state, max_ev)?;
         state.save_atomic(&state_path)?;
         claimed += 1;
         sync_attempts(&mut state, &mcp, &mut recorded_calls);
@@ -1590,6 +2909,7 @@ async fn run_remote(args: &Args) -> Result<Value, String> {
             &direction,
             &input_fp,
             &claim_receipt,
+            false,
         )
         .await?;
         sync_attempts(&mut state, &mcp, &mut recorded_calls);
@@ -1599,10 +2919,12 @@ async fn run_remote(args: &Args) -> Result<Value, String> {
             "item_done",
             json!({
                 "work_id": work_id, "epoch": epoch,
+                "mode": item["mode"],
                 "claim_event": claim_receipt.event_id,
                 "observation_event": item["observation_event"],
                 "complete_event": item["complete_event"],
                 "handoff_event": item["handoff_event"],
+                "server_delivery_id": item["server_delivery_id"],
                 "status_after_handoff": item["status_after_handoff"],
                 "evidence_sha256": item["evidence_sha256"],
                 "work_items_counted": state.counters.work_items_started,
@@ -1612,8 +2934,14 @@ async fn run_remote(args: &Args) -> Result<Value, String> {
         );
         trace_rows.push(json!({
             "work_id": work_id, "direction": direction, "epoch": epoch,
+            "mode": item["mode"],
+            "server_delivery_id": item["server_delivery_id"],
             "evidence_sha256": item["evidence_sha256"]
         }));
+        if claimed >= max_items {
+            stop_reason = "max_items_reached".into();
+            break;
+        }
         if mcp.remaining_time() < Duration::from_secs(ITEM_TIME_RESERVE_SECS) {
             stop_reason = "time_below_claim_reserve".into();
             break;
@@ -1732,17 +3060,275 @@ mod tests {
 
     #[test]
     fn call_budget_reserves_full_item_before_claim_and_never_uses_short_reserve() {
-        assert!(!full_item_call_reserve_ok(0, 9));
-        assert!(full_item_call_reserve_ok(0, 10));
-        assert!(!full_item_call_reserve_ok(3, 12));
-        assert!(full_item_call_reserve_ok(3, 13));
-        assert!(!claim_call_reserve_ok(1, 9));
-        assert!(claim_call_reserve_ok(1, 10));
-        assert!(!claim_call_reserve_ok(4, 12));
-        assert!(claim_call_reserve_ok(4, 13));
-        // Startup health + project + task list already used 3; max-calls 12
-        // cannot fund a complete item (needs 9 after the pre-claim list).
-        assert!(!full_item_call_reserve_ok(3, 12));
-        assert!(full_item_call_reserve_ok(3, 13));
+        assert!(!full_item_call_reserve_ok(0, ITEM_CALLS_INCLUDING_LIST - 1));
+        assert!(full_item_call_reserve_ok(0, ITEM_CALLS_INCLUDING_LIST));
+        assert!(!full_item_call_reserve_ok(3, ITEM_CALLS_INCLUDING_LIST + 2));
+        assert!(full_item_call_reserve_ok(3, ITEM_CALLS_INCLUDING_LIST + 3));
+        assert!(!claim_call_reserve_ok(1, ITEM_CALLS_AFTER_CLAIM));
+        assert!(claim_call_reserve_ok(1, ITEM_CALLS_AFTER_CLAIM + 1));
+        assert!(!claim_call_reserve_ok(4, ITEM_CALLS_AFTER_CLAIM + 3));
+        assert!(claim_call_reserve_ok(4, ITEM_CALLS_AFTER_CLAIM + 4));
+    }
+
+    #[test]
+    fn select_binding_is_fail_closed_on_enabled_and_node_scope() {
+        let base = |binding: Value| {
+            json!({
+                "projects": [{
+                    "project_id": "p1",
+                    "status": "active",
+                    "binding_status": "configured",
+                    "version": "v1",
+                    "task_bindings": [binding]
+                }]
+            })
+        };
+        assert!(select_binding_from_payload(
+            &base(
+                json!({"task_id": "t1", "allowed_work_types": ["exploration"], "max_concurrent": 1})
+            ),
+            "p1",
+            Some("t1"),
+        )
+        .is_err());
+        assert!(select_binding_from_payload(
+            &base(json!({"task_id": "t1", "enabled": false, "allowed_work_types": ["exploration"], "max_concurrent": 1})),
+            "p1",
+            Some("t1"),
+        )
+        .is_err());
+        assert!(select_binding_from_payload(
+            &base(json!({"task_id": "t1", "enabled": true, "allowed_work_types": ["exploration"], "node_scope": ["n1"], "max_concurrent": 1})),
+            "p1",
+            Some("t1"),
+        )
+        .is_err());
+        assert!(select_binding_from_payload(
+            &base(json!({"task_id": "t1", "enabled": true, "allowed_work_types": ["exploration"], "node_scope": "root", "max_concurrent": 1})),
+            "p1",
+            Some("t1"),
+        )
+        .is_err());
+        let selected = select_binding_from_payload(
+            &json!({
+                "projects": [{
+                    "project_id": "p1",
+                    "status": "active",
+                    "binding_status": "configured",
+                    "version": "v1",
+                    "task_bindings": [
+                        {"task_id": "t1", "enabled": true, "allowed_work_types": ["formal"], "node_scope": [], "max_concurrent": 1},
+                        {"task_id": "t2", "enabled": true, "allowed_work_types": ["exploration"], "node_scope": null, "max_concurrent": 2}
+                    ]
+                }]
+            }),
+            "p1",
+            Some("t2"),
+        )
+        .unwrap();
+        assert_eq!(selected.task_id, "t2");
+        assert_eq!(selected.max_concurrent, 2);
+        assert_eq!(selected.allowed_work_types, json!(["exploration"]));
+    }
+
+    #[test]
+    fn submission_content_requires_evidence_or_explicit_drill() {
+        let ctx = json!({"target": {"node_id": "n1", "version": 2, "status": "OPEN"}});
+        let base = Args::default();
+        assert!(load_submission_content(&base, "m", 1, 1, &ctx).is_err());
+
+        let drill = Args {
+            drill: true,
+            ..Args::default()
+        };
+        let d = load_submission_content(&drill, "m", 1, 1, &ctx).unwrap();
+        assert_eq!(d.mode, "drill");
+        assert!(d.observation.starts_with("[DRILL"));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ev = tmp.path().join("evidence.md");
+        std::fs::write(&ev, "Lemma proof sketch\r\nverified locally\r\n").unwrap();
+        let mut formal = Args {
+            evidence_file: Some(ev),
+            ..Args::default()
+        };
+        let f = load_submission_content(&formal, "m", 1, 1, &ctx).unwrap();
+        assert_eq!(f.mode, "formal");
+        assert_eq!(f.observation, "Lemma proof sketch\nverified locally");
+        assert_eq!(f.evidence_sha256.len(), 64);
+
+        let big = tmp.path().join("big.md");
+        std::fs::write(&big, "x".repeat(MAX_EVIDENCE_BYTES + 1)).unwrap();
+        formal.evidence_file = Some(big);
+        assert!(load_submission_content(&formal, "m", 1, 1, &ctx).is_err());
+    }
+
+    #[test]
+    fn readonly_state_does_not_create_dir_or_lock_and_rejects_corrupt_json() {
+        let tmp = tempfile::tempdir().unwrap();
+        let missing_dir = tmp.path().join("never-created");
+        let args = Args {
+            state_dir: Some(missing_dir.clone()),
+            ..Args::default()
+        };
+        let (state_path, ledger_path) = state_and_ledger_paths(&args, false).unwrap();
+        assert!(!missing_dir.exists());
+        assert!(read_state_readonly(&state_path, &scope())
+            .unwrap()
+            .is_none());
+        assert!(SharedLedger::load(&ledger_path)
+            .unwrap()
+            .deliveries
+            .is_empty());
+        assert!(!missing_dir.exists());
+
+        std::fs::create_dir_all(&missing_dir).unwrap();
+        std::fs::write(&state_path, b"{not json").unwrap();
+        assert!(read_state_readonly(&state_path, &scope()).is_err());
+    }
+
+    #[tokio::test]
+    async fn mcp_gzip_429_retry_no_write_retry_and_overflow_guard() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // gzip.compress(b'{"ok":true}', mtime=0)
+        const GZIP_OK: &[u8] = &[
+            31, 139, 8, 0, 0, 0, 0, 0, 2, 3, 171, 86, 202, 207, 86, 178, 42, 41, 42, 77, 173, 5, 0,
+            144, 95, 212, 167, 11, 0, 0, 0,
+        ];
+
+        assert!(Mcp::new(
+            "http://127.0.0.1:1",
+            "tok".into(),
+            10,
+            u64::MAX,
+            Instant::now()
+        )
+        .is_err());
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let saw_gzip = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_gzip_srv = saw_gzip.clone();
+        let retry_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let retry_hits_srv = retry_hits.clone();
+        let claim_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let claim_hits_srv = claim_hits.clone();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let n = stream.read(&mut tmp).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(pos + 4);
+                            let hdr = String::from_utf8_lossy(&buf[..pos]);
+                            for line in hdr.lines() {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.eq_ignore_ascii_case("content-length") {
+                                        content_len = v.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end {
+                        if buf.len() >= end + content_len {
+                            break;
+                        }
+                    }
+                }
+                if buf.is_empty() {
+                    continue;
+                }
+                let req = String::from_utf8_lossy(&buf).to_string();
+                let lower = req.to_ascii_lowercase();
+                if lower.contains("accept-encoding:") && lower.contains("gzip") {
+                    saw_gzip_srv.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                let first_line = req.lines().next().unwrap_or("");
+                if first_line.starts_with("GET /gzip ") {
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        GZIP_OK.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes()).await;
+                    let _ = stream.write_all(GZIP_OK).await;
+                } else if first_line.starts_with("GET /retry429 ") {
+                    let hit = retry_hits_srv.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if hit == 0 {
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Length: 4\r\nConnection: close\r\n\r\nslow")
+                            .await;
+                    } else {
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}")
+                            .await;
+                    }
+                } else if first_line.starts_with("POST /mcp ") && req.contains("claim_exploration")
+                {
+                    let hit = claim_hits_srv.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if hit == 0 {
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 409 Conflict\r\nContent-Length: 14\r\nConnection: close\r\n\r\nalready leased")
+                            .await;
+                    } else {
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy")
+                            .await;
+                    }
+                } else if first_line.starts_with("POST /mcp ") && req.contains("tools/list") {
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\nboom")
+                        .await;
+                }
+            }
+        });
+
+        let mcp = Mcp::new(
+            &format!("http://{addr}"),
+            "tok".into(),
+            20,
+            1,
+            Instant::now(),
+        )
+        .unwrap();
+        let (st, val) = mcp.get_json("/gzip").await.unwrap();
+        assert_eq!(st, 200);
+        assert_eq!(val, json!({"ok": true}));
+        assert!(saw_gzip.load(std::sync::atomic::Ordering::Relaxed));
+
+        let (st2, val2) = mcp.get_json("/retry429").await.unwrap();
+        assert_eq!(st2, 200);
+        assert_eq!(val2, json!({"ok": true}));
+        assert_eq!(retry_hits.load(std::sync::atomic::Ordering::Relaxed), 2);
+
+        let err_409 = mcp
+            .call_mcp("claim_exploration", json!({"work_id": 1}))
+            .await
+            .unwrap_err();
+        assert!(err_409.is_deterministic_rejection());
+
+        let err_429 = mcp
+            .call_mcp("claim_exploration", json!({"work_id": 1}))
+            .await
+            .unwrap_err();
+        assert!(!err_429.is_deterministic_rejection());
+        assert_eq!(claim_hits.load(std::sync::atomic::Ordering::Relaxed), 2);
+
+        assert!(mcp.tools().await.is_err());
+        server.abort();
     }
 }

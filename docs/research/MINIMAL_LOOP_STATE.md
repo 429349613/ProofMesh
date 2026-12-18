@@ -14,9 +14,11 @@
   缩小或任务边界变化都拒绝复用旧状态。
 - schema v1（旧 `scope` 字符串）被明确识别为 legacy 并报错，不静默迁移为新作用域；
   需要先与 Host 对账再建立新状态。损坏/缺失状态同样不默认为全新任务。
-- `open_for_run(path, scope, reconciled_empty_with_host)` 只在显式记录已完成 Host
-  对账时允许创建新状态；否则返回错误。`StateLock` 为同一状态文件提供单写者锁
-  （并发写失败；崩溃留下的锁超过 300 秒可按文档清理）。
+- `open_for_run(path, scope, reconciled_empty_with_host)` 仅在文件确实返回 `NotFound`
+  且显式记录已完成 Host 对账时允许创建新状态；否则返回错误。`StateLock` 使用操作系统
+  文件锁（Unix `flock` 带 `EINTR` 重试 / Windows `LockFileEx`）提供单写者互斥，并支持
+  `acquire_with_timeout` 带抖动退避重试。进程退出或崩溃时操作系统会自动释放锁，**严禁
+  手工或按时长删除 `.lock` 文件**（否则会破坏 inode 级互斥）。
 
 ## 原子写与故障恢复
 

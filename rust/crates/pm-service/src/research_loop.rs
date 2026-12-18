@@ -12,11 +12,10 @@ use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const LOOP_STATE_SCHEMA_VERSION: u32 = 2;
 pub const MAX_AUTOMATIC_ITEMS: u32 = 2;
-pub const STALE_LOCK_SECONDS: u64 = 300;
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -191,7 +190,10 @@ fn now_unix() -> u64 {
 }
 
 fn unique_temp_path(path: &Path) -> PathBuf {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     let name = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -244,7 +246,54 @@ fn replace_file(temp: &Path, destination: &Path) -> std::io::Result<()> {
 
 #[cfg(not(windows))]
 fn replace_file(temp: &Path, destination: &Path) -> std::io::Result<()> {
-    std::fs::rename(temp, destination)
+    std::fs::rename(temp, destination)?;
+    let parent = destination
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if let Ok(dir) = File::open(parent) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
+}
+
+/// Write `bytes` to `path` via a same-directory unique temp file (`create_new`),
+/// `sync_all`, and atomic platform replacement (Unix `rename` + parent dir
+/// `fsync`; Windows `MoveFileExW`). Never deletes `path` before replacement,
+/// and cleans up the temp file on any write/sync/replace failure.
+pub fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    atomic_write_with_replace(path, bytes, replace_file)
+}
+
+fn atomic_write_with_replace(
+    path: &Path,
+    bytes: &[u8],
+    replace: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> Result<(), String> {
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("create parent directory failed: {error}"))?;
+    }
+    let temp = unique_temp_path(path);
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)
+        .map_err(|error| format!("create unique temp file failed: {error}"))?;
+    if let Err(error) = file.write_all(bytes).and_then(|_| file.sync_all()) {
+        drop(file);
+        let _ = std::fs::remove_file(&temp);
+        return Err(format!("flush temp file failed: {error}"));
+    }
+    drop(file);
+    if let Err(error) = replace(&temp, path) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(format!("replace target file failed: {error}"));
+    }
+    Ok(())
 }
 
 /// Process-level exclusive lock using OS file locks (flock on Unix,
@@ -255,31 +304,61 @@ pub struct StateLock {
 }
 
 impl StateLock {
+    /// Non-blocking single-shot lock acquisition. Never delete the `.lock` file
+    /// while processes may run: OS file locks release automatically on exit or
+    /// crash, and unlinking can break inode-based mutual exclusion.
     pub fn acquire(state_path: &Path) -> Result<Self, String> {
-        let mut lock_name = state_path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("loop-state")
-            .to_string();
-        lock_name.push_str(".lock");
-        let path = state_path
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .join(lock_name);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|error| format!("create loop lock directory failed: {error}"))?;
-        }
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)
-            .map_err(|error| format!("open loop lock failed: {error}"))?;
+        let file = open_lock_file(state_path)?;
         acquire_os_lock(&file)?;
         Ok(Self { _file: file })
     }
+
+    /// Acquire the exclusive OS file lock, retrying with bounded jittered
+    /// backoff until `timeout` elapses.
+    pub fn acquire_with_timeout(state_path: &Path, timeout: Duration) -> Result<Self, String> {
+        let file = open_lock_file(state_path)?;
+        let deadline = Instant::now() + timeout;
+        let mut backoff_ms = 5u64;
+        let mut attempt = 0u64;
+        loop {
+            match acquire_os_lock(&file) {
+                Ok(()) => return Ok(Self { _file: file }),
+                Err(err) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err(err);
+                    }
+                    let jitter = (u64::from(std::process::id()).wrapping_add(attempt * 13)) % 7;
+                    let sleep_for = Duration::from_millis(backoff_ms + jitter).min(remaining);
+                    std::thread::sleep(sleep_for);
+                    backoff_ms = (backoff_ms * 2).min(100);
+                    attempt = attempt.wrapping_add(1);
+                }
+            }
+        }
+    }
+}
+
+fn open_lock_file(state_path: &Path) -> Result<File, String> {
+    let mut lock_name = state_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("loop-state")
+        .to_string();
+    lock_name.push_str(".lock");
+    let parent = state_path.parent().filter(|p| !p.as_os_str().is_empty());
+    let path = parent.map_or_else(|| PathBuf::from(&lock_name), |p| p.join(&lock_name));
+    if let Some(dir) = parent {
+        std::fs::create_dir_all(dir)
+            .map_err(|error| format!("create loop lock directory failed: {error}"))?;
+    }
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(|error| format!("open loop lock failed: {error}"))
 }
 
 impl Drop for StateLock {
@@ -295,14 +374,16 @@ fn acquire_os_lock(file: &File) -> Result<(), String> {
     const LOCK_EX: i32 = 2;
     const LOCK_NB: i32 = 4;
     // SAFETY: fd is a valid open descriptor for the duration of the call.
-    let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) };
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(format!(
-            "loop state is locked by another writer ({})",
-            std::io::Error::last_os_error()
-        ))
+    loop {
+        let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(format!("loop state is locked by another writer ({err})"));
     }
 }
 
@@ -380,13 +461,16 @@ impl LoopState {
     /// missing and legacy (schema 1) files are errors, never implicitly new.
     pub fn load_for(path: &Path, scope: &LoopScope) -> Result<Self, String> {
         scope.validate()?;
-        if !path.exists() {
-            return Err(
-                "loop state file is missing; reconcile with the Host before starting fresh".into(),
-            );
-        }
-        let raw = std::fs::read_to_string(path)
-            .map_err(|error| format!("read loop state failed: {error}"))?;
+        let raw = match std::fs::read_to_string(path) {
+            Ok(raw) => raw,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(
+                    "loop state file is missing; reconcile with the Host before starting fresh"
+                        .into(),
+                );
+            }
+            Err(error) => return Err(format!("read loop state failed: {error}")),
+        };
         let value: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}'))
             .map_err(|error| format!("invalid loop state JSON: {error}"))?;
         if value.get("schema_version").and_then(Value::as_u64) == Some(1) {
@@ -415,15 +499,19 @@ impl LoopState {
         scope: &LoopScope,
         reconciled_empty_with_host: bool,
     ) -> Result<Self, String> {
-        if path.exists() {
-            Self::load_for(path, scope)
-        } else if reconciled_empty_with_host {
-            Self::new(scope.clone())
-        } else {
-            Err(
-                "loop state file is missing and Host reconciliation has not been recorded; refusing to treat it as a fresh claim"
-                    .into(),
-            )
+        match std::fs::metadata(path) {
+            Ok(_) => Self::load_for(path, scope),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if reconciled_empty_with_host {
+                    Self::new(scope.clone())
+                } else {
+                    Err(
+                        "loop state file is missing and Host reconciliation has not been recorded; refusing to treat it as a fresh claim"
+                            .into(),
+                    )
+                }
+            }
+            Err(error) => Err(format!("stat loop state failed: {error}")),
         }
     }
 
@@ -466,31 +554,10 @@ impl LoopState {
     ) -> Result<(), String> {
         self.validate()?;
         self.updated_at = now_unix();
-        if let Some(parent) = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-        {
-            std::fs::create_dir_all(parent)
-                .map_err(|error| format!("create loop state directory failed: {error}"))?;
-        }
-        let temp = unique_temp_path(path);
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp)
-            .map_err(|error| format!("create unique loop state temp failed: {error}"))?;
-        let serialized = serde_json::to_vec_pretty(self)
+        let mut serialized = serde_json::to_vec_pretty(self)
             .map_err(|error| format!("serialize loop state failed: {error}"))?;
-        file.write_all(&serialized)
-            .and_then(|_| file.write_all(b"\n"))
-            .and_then(|_| file.sync_all())
-            .map_err(|error| format!("flush loop state failed: {error}"))?;
-        drop(file);
-        if let Err(error) = replace(&temp, path) {
-            let _ = std::fs::remove_file(&temp);
-            return Err(format!("replace loop state failed: {error}"));
-        }
-        Ok(())
+        serialized.push(b'\n');
+        atomic_write_with_replace(path, &serialized, replace)
     }
 
     /// Save through a same-directory unique temp file, fsync, then an atomic
@@ -589,6 +656,26 @@ impl LoopState {
         Ok(())
     }
 
+    /// Record the order status observed after a unique server `handoff` event
+    /// for `(work_id, epoch, instance_id)` was already confirmed. Another
+    /// worker may immediately re-claim (`LEASED`) or close the order between
+    /// handoff and readback, so those post-handoff statuses are accepted here.
+    pub fn confirm_handoff_readback_after_event(
+        &mut self,
+        order_status: &str,
+    ) -> Result<(), String> {
+        if !matches!(
+            order_status,
+            "OPEN" | "CANDIDATE" | "LEASED" | "CLOSED" | "ADOPTED" | "COMPLETED" | "CANCELLED"
+        ) {
+            return Err(format!(
+                "unexpected post-handoff order status {order_status:?}"
+            ));
+        }
+        self.handoff_readback = Some(order_status.into());
+        Ok(())
+    }
+
     pub fn order_status_claimable(order_status: &str) -> bool {
         order_status == "OPEN"
     }
@@ -671,6 +758,12 @@ impl LoopState {
         if receipt.instance_id != self.scope.instance_id {
             return Err("receipt belongs to another instance".into());
         }
+        if receipt.agent_id != self.scope.instance_id {
+            return Err("receipt agent_id does not match loop instance_id".into());
+        }
+        if receipt.epoch == 0 {
+            return Err("receipt epoch must be positive".into());
+        }
         if receipt.task_id.trim().is_empty() || receipt.agent_id.trim().is_empty() {
             return Err("receipt needs task_id and agent_id".into());
         }
@@ -703,7 +796,7 @@ impl LoopState {
             if !already_counted && self.status != "needs_manual_review" {
                 self.status = "running".into();
             }
-        } else if new_event {
+        } else if new_event && self.status != "needs_manual_review" && self.status != "handed_off" {
             self.status = if receipt.handed_off {
                 "handed_off".into()
             } else if receipt.result_kind == "complete" {
@@ -725,7 +818,7 @@ impl LoopState {
     }
 
     pub fn within_budget(&self, budget: &LoopBudget) -> bool {
-        self.counters.work_items_started < budget.max_items
+        self.counters.work_items_started <= budget.max_items
             && budget
                 .max_tool_calls
                 .is_none_or(|limit| self.counters.network_calls < limit)
@@ -1347,6 +1440,52 @@ mod tests {
         state.confirm_handoff_readback("OPEN").unwrap();
         assert_eq!(state.handoff_readback.as_deref(), Some("OPEN"));
         assert!(state.confirm_handoff_readback("LEASED").is_err());
+        state
+            .confirm_handoff_readback_after_event("LEASED")
+            .unwrap();
+        assert_eq!(state.handoff_readback.as_deref(), Some("LEASED"));
+    }
+
+    #[test]
+    fn state_lock_handles_bare_path_timeout_and_receipt_guards() {
+        let dir = std::env::temp_dir().join(format!("pm-loop-hard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.json");
+        let guard = StateLock::acquire(&path).unwrap();
+        let path_clone = path.clone();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            drop(guard);
+        });
+        let reacquired = StateLock::acquire_with_timeout(&path_clone, Duration::from_secs(1));
+        assert!(reacquired.is_ok());
+        releaser.join().unwrap();
+
+        let mut state = LoopState::new(scope()).unwrap();
+        let mut zero_epoch = receipt(9, 0, 10, "claimed");
+        zero_epoch.epoch = 0;
+        assert!(state.record_receipt(&zero_epoch).is_err());
+        let mut bad_agent = receipt(9, 1, 10, "claimed");
+        bad_agent.agent_id = "other-agent".into();
+        assert!(state.record_receipt(&bad_agent).is_err());
+        state.record_receipt(&receipt(9, 1, 11, "claimed")).unwrap();
+        let budget = LoopBudget::manual_single_measured(5, 3);
+        assert!(state.within_budget(&budget));
+        state.record_receipt(&receipt(9, 1, 12, "handoff")).unwrap();
+        assert_eq!(state.status, "handed_off");
+        // Late non-claimed event must not regress handed_off back to running.
+        state
+            .record_receipt(&receipt(9, 1, 13, "complete"))
+            .unwrap();
+        assert_eq!(state.status, "handed_off");
+        // Needs manual review must not be cleared by record_receipt.
+        state.status = "needs_manual_review".into();
+        state
+            .record_receipt(&receipt(9, 1, 14, "complete"))
+            .unwrap();
+        assert_eq!(state.status, "needs_manual_review");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
