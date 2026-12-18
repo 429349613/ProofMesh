@@ -593,7 +593,7 @@ impl Mcp {
             .post_json_idempotent("/api/research/closeout/delivery-blocker", payload)
             .await
         {
-            Ok(reply) => Ok(if reply["blocked"] == true {
+            Ok(reply) => Ok(if reply["blocked"].as_bool().ok_or("invalid server blocker response")? {
                 reply["reason"].as_str().map(str::to_string).or_else(|| {
                     Some("duplicate_delivery_pending_review: blocked by server ledger".into())
                 })
@@ -607,13 +607,13 @@ impl Mcp {
         }
     }
 
-    async fn has_server_delivery(
+    async fn find_server_delivery(
         &self,
-        project_id: &str,
-        task_id: &str,
-        work_id: u64,
-        epoch: u64,
-    ) -> Result<bool, String> {
+        expected: &Value,
+        member: &str,
+    ) -> Result<Option<ServerReceipt>, String> {
+        let project_id = expected["project_id"].as_str().ok_or("missing project")?;
+        let task_id = expected["task_id"].as_str().ok_or("missing task")?;
         let mut after: Option<i64> = None;
         for _ in 0..MAX_LIST_PAGES {
             let mut path = format!(
@@ -636,15 +636,17 @@ impl Mcp {
             let deliveries = payload["deliveries"]
                 .as_array()
                 .ok_or_else(|| "server closeout list missing deliveries array".to_string())?;
-            if deliveries.iter().any(|d| {
-                d["work_id"].as_u64() == Some(work_id) && d["epoch"].as_u64() == Some(epoch)
+            if let Some(delivery) = deliveries.iter().find(|d| {
+                d["work_id"] == expected["work_id"]
+                    && d["epoch"] == expected["epoch"]
+                    && d["member_id"] == member
             }) {
-                return Ok(true);
+                return validate_delivery(delivery, expected, member).map(Some);
             }
             let has_more = payload["has_more"].as_bool().unwrap_or(false);
             let next = payload["next_after_delivery_id"].as_i64();
             if !has_more {
-                return Ok(false);
+                return Ok(None);
             }
             match next {
                 Some(cursor) if after.is_none_or(|prev| cursor > prev) => after = Some(cursor),
@@ -1332,12 +1334,31 @@ async fn fetch_work_events_all(
                 json!({"work_id": work_id, "since_id": since_id, "limit": LIST_PAGE_LIMIT}),
             )
             .await?;
-        let page_events = listed["events"].as_array().cloned().unwrap_or_default();
+        let page_events = listed["events"]
+            .as_array()
+            .ok_or("list_exploration missing events")?;
         let mut max_event = since_id;
-        for event in &page_events {
+        for event in page_events {
             if let Some(id) = event["event_id"].as_u64() {
                 max_event = max_event.max(id);
-                events_by_id.insert(id, event.clone());
+                // The Host also returns messages addressed to this work from
+                // other orders. Advance the cursor but never reuse their ids.
+                if event["work_id"].as_u64() != Some(work_id) {
+                    continue;
+                }
+                let mut event = event.clone();
+                if let (Some(tag), Some(text)) = (
+                    listed["untrusted_data_delimiter"].as_str(),
+                    event["content"].as_str(),
+                ) {
+                    if let Some(inner) = text
+                        .strip_prefix(&format!("<{tag}>\n"))
+                        .and_then(|s| s.strip_suffix(&format!("\n</{tag}>")))
+                    {
+                        event["content"] = Value::String(inner.to_owned());
+                    }
+                }
+                events_by_id.insert(id, event);
             }
         }
         if (page_events.len() as u64) >= LIST_PAGE_LIMIT && max_event > since_id {
@@ -1410,6 +1431,7 @@ fn persist_local_delivery_cache(ledger_path: &Path, delivery: Delivery) -> Resul
         let mut merged: BTreeSet<u64> = existing.event_ids.iter().copied().collect();
         merged.extend(delivery.event_ids.iter().copied());
         existing.event_ids = merged.into_iter().collect();
+        existing.status = delivery.status;
         ledger.save_atomic(ledger_path)?;
         return Ok(());
     }
@@ -1441,6 +1463,42 @@ fn delivery_payload(
         "epoch": epoch,
         "event_ids": event_ids,
     })
+}
+
+#[derive(serde::Deserialize)]
+struct ServerReceipt {
+    delivery_id: i64,
+    event_ids: Vec<u64>,
+    status: String,
+    attempt_purpose: String,
+}
+
+// A successful HTTP exchange can still be a replay of a withdrawn receipt.
+fn validate_delivery(
+    delivery: &Value,
+    payload: &Value,
+    member: &str,
+) -> Result<ServerReceipt, String> {
+    let receipt: ServerReceipt = serde_json::from_value(delivery.clone())
+        .map_err(|err| format!("invalid server receipt: {err}"))?;
+    if receipt.delivery_id <= 0 || receipt.event_ids.is_empty() || receipt.event_ids.contains(&0) {
+        return Err("server receipt missing positive delivery or event ids".into());
+    }
+    if !matches!(
+        receipt.status.as_str(),
+        DELIVERED_PENDING_REVIEW | "accepted"
+    ) {
+        return Err("server receipt is not pending review or accepted".into());
+    }
+    if delivery["member_id"] != member {
+        return Err("server receipt member mismatch".into());
+    }
+    for (key, value) in payload.as_object().ok_or("expected delivery object")? {
+        if delivery.get(key) != Some(value) {
+            return Err(format!("server receipt mismatch: {key}"));
+        }
+    }
+    Ok(receipt)
 }
 
 fn blocker_payload(
@@ -1661,43 +1719,53 @@ async fn reconcile_disk_pending(
                 "node": order_after["node_id"],
                 "version": version
             }));
+            let mut cached_ids = vec![event_id];
+            let mut status = DELIVERED_PENDING_REVIEW.to_owned();
+            let mut purpose = "recovered_handoff".to_owned();
             if !args.local_ledger_only {
-                let already_recorded = mcp
-                    .has_server_delivery(&args.project_id, &task_id, work_id, epoch)
-                    .await?;
-                if !already_recorded {
-                    let payload = delivery_payload(
-                        args,
-                        &task_id,
-                        version,
-                        &direction,
-                        &input_fp,
-                        "recovered_handoff",
-                        work_id,
-                        epoch,
-                        &[event_id],
-                    );
-                    if let Err(err) = mcp
+                let payload = delivery_payload(
+                    args,
+                    &task_id,
+                    version,
+                    &direction,
+                    &input_fp,
+                    "recovered_handoff",
+                    work_id,
+                    epoch,
+                    &[event_id],
+                );
+                // An earlier formal receipt predates the handoff and has its
+                // own event ids and purpose. Verify the rest of the binding.
+                let mut expected = payload.clone();
+                if let Some(fields) = expected.as_object_mut() {
+                    fields.remove("event_ids");
+                    fields.remove("attempt_purpose");
+                }
+                let member = &state.scope.member_id;
+                let receipt = if let Some(stored) =
+                    mcp.find_server_delivery(&expected, member).await?
+                {
+                    stored
+                } else {
+                    match mcp
                         .post_json_idempotent("/api/research/closeout/deliveries", &payload)
                         .await
                     {
-                        let race_recorded = err.status() == Some(409)
-                            && mcp
-                                .has_server_delivery(&args.project_id, &task_id, work_id, epoch)
-                                .await
-                                .unwrap_or(false);
-                        if !race_recorded {
-                            if matches!(err.status(), Some(404 | 503)) {
-                                return Err(format!(
-                                    "server closeout ledger unavailable during handoff recovery ({err}); enable `research-closeout` or pass --local-ledger-only"
-                                ));
-                            }
-                            return Err(format!(
-                                "server closeout ledger backfill failed during handoff recovery: {err}"
-                            ));
+                        Ok(reply) => validate_delivery(&reply["delivery"], &payload, member)?,
+                        Err(err) if err.status() == Some(409) => mcp
+                            .find_server_delivery(&expected, member)
+                            .await?
+                            .ok_or("conflicting handoff receipt; pending retained")?,
+                        Err(err) => {
+                            return Err(format!("server closeout ledger backfill failed: {err}"))
                         }
                     }
-                }
+                };
+                cached_ids.extend(receipt.event_ids);
+                cached_ids.sort_unstable();
+                cached_ids.dedup();
+                status = receipt.status;
+                purpose = receipt.attempt_purpose;
             }
             persist_local_delivery_cache(
                 ledger_path,
@@ -1707,13 +1775,13 @@ async fn reconcile_disk_pending(
                     target_version: version,
                     direction,
                     input_fingerprint: input_fp,
-                    attempt_purpose: "recovered_handoff".into(),
+                    attempt_purpose: purpose,
                     work_id,
                     member_id: state.scope.member_id.clone(),
                     instance_id: args.instance_id.clone(),
                     epoch,
-                    event_ids: vec![event_id],
-                    status: DELIVERED_PENDING_REVIEW.into(),
+                    event_ids: cached_ids,
+                    status,
                     created_at: now(),
                 },
             )?;
@@ -1761,20 +1829,35 @@ async fn finish_claim_to_handoff(
             json!({"work_id": work_id, "agent_id": args.instance_id, "epoch": epoch, "limit": 30}),
         )
         .await?;
+    let target = &context["target"];
+    if target["version"] != version
+        || target["node_id"].as_str().is_none_or(str::is_empty)
+        || context
+            .get("task_id")
+            .is_some_and(|id| id != &binding.task_id)
+        || context.get("work_id").is_some_and(|id| id != work_id)
+        || context.get("epoch").is_some_and(|id| id != epoch)
+        || sha(&json!({"task_id":binding.task_id,"node":target["node_id"],"version":version}))
+            != input_fp
+    {
+        return Err("target identity/version mismatch; refusing publication".into());
+    }
     let content = load_submission_content(args, member, work_id, epoch, &context)?;
-    // Reuse already-published observation/complete events for this (epoch,
-    // instance_id) so recovery never appends duplicate submission events.
+    // Reuse only the actual submitted text, even when a lease contains
+    // other progress notes or a previous submission with different evidence.
     let existing_events = fetch_work_events_all(mcp, work_id, 0).await?;
-    let existing_obs = existing_events.iter().find_map(|e| {
-        if e["kind"] == "observation"
-            && e["epoch"].as_u64() == Some(epoch)
-            && e["agent"].as_str() == Some(args.instance_id.as_str())
-        {
-            e["event_id"].as_u64()
-        } else {
-            None
-        }
-    });
+    let matching_event = |kind: &str, text: &str, after: u64| {
+        existing_events.iter().rev().find_map(|e| {
+            let id = e["event_id"].as_u64()?;
+            (id > after
+                && e["kind"] == kind
+                && e["epoch"].as_u64() == Some(epoch)
+                && e["agent"] == args.instance_id
+                && e["content"] == text)
+                .then_some(id)
+        })
+    };
+    let existing_obs = matching_event("observation", &content.observation, claim_receipt.event_id);
     let obs_id = if let Some(id) = existing_obs {
         id
     } else {
@@ -1792,16 +1875,7 @@ async fn finish_claim_to_handoff(
             .await?;
         obs["event_id"].as_u64().ok_or("observation event id")?
     };
-    let existing_complete = existing_events.iter().find_map(|e| {
-        if e["kind"] == "complete"
-            && e["epoch"].as_u64() == Some(epoch)
-            && e["agent"].as_str() == Some(args.instance_id.as_str())
-        {
-            e["event_id"].as_u64()
-        } else {
-            None
-        }
-    });
+    let existing_complete = matching_event("complete", &content.complete, obs_id);
     let complete_id = if let Some(id) = existing_complete {
         id
     } else {
@@ -1829,7 +1903,7 @@ async fn finish_claim_to_handoff(
 
     // Record the formal delivery receipt on the server E1 ledger BEFORE
     // publishing `handoff` (while the lease is still held by this instance).
-    let server_delivery_id = if args.local_ledger_only {
+    let server_receipt = if args.local_ledger_only {
         None
     } else {
         let payload = delivery_payload(
@@ -1844,10 +1918,10 @@ async fn finish_claim_to_handoff(
             &pre_handoff_ids,
         );
         let reply = mcp.record_server_delivery(&payload).await?;
-        reply
-            .pointer("/delivery/delivery_id")
-            .and_then(Value::as_i64)
+        Some(validate_delivery(&reply["delivery"], &payload, member)?)
     };
+    let server_delivery_id = server_receipt.as_ref().map(|r| r.delivery_id);
+    let status = server_receipt.map_or_else(|| DELIVERED_PENDING_REVIEW.to_owned(), |r| r.status);
     trace.record(
         "server_delivery_recorded",
         json!({
@@ -1874,7 +1948,7 @@ async fn finish_claim_to_handoff(
                 instance_id: args.instance_id.clone(),
                 epoch,
                 event_ids: pre_handoff_ids,
-                status: DELIVERED_PENDING_REVIEW.into(),
+                status,
                 created_at: now(),
             },
         )?;
@@ -1990,7 +2064,7 @@ async fn finish_claim_to_handoff(
             instance_id: args.instance_id.clone(),
             epoch,
             event_ids: event_ids_set.into_iter().collect(),
-            status: DELIVERED_PENDING_REVIEW.into(),
+            status,
             created_at: now(),
         },
     )?;
@@ -2144,7 +2218,10 @@ async fn run_remote(args: &Args) -> Result<Value, String> {
         }));
     }
     if args.command == "discover" {
-        let ledger = SharedLedger::load(&ledger_path)?;
+        let ledger = args
+            .local_ledger_only
+            .then(|| SharedLedger::load(&ledger_path))
+            .transpose()?;
         let mut rows: Vec<Value> = Vec::with_capacity(orders.len());
         for o in &orders {
             let direction = normalize_direction(o["direction"].as_str().unwrap_or(""));
@@ -2160,33 +2237,30 @@ async fn run_remote(args: &Args) -> Result<Value, String> {
                 .is_some_and(|v| !v.is_null() && v != member.as_str())
             {
                 Some("assigned_to_another_member".to_string())
-            } else if let Some(local) = ledger.delivery_blocker(
-                &args.project_id,
-                &binding.task_id,
-                version,
-                &direction,
-                &input_fp,
-                &args.purpose,
-                o["work_id"].as_u64(),
-            ) {
-                Some(local)
-            } else if !args.local_ledger_only {
-                if mcp.attempts() < u64::from(args.max_calls) && !mcp.remaining_time().is_zero() {
-                    let payload = blocker_payload(
-                        args,
-                        &binding.task_id,
-                        version,
-                        &direction,
-                        &input_fp,
-                        &args.purpose,
-                        o["work_id"].as_u64(),
-                    );
-                    mcp.check_server_blocker(&payload).await?
-                } else {
-                    Some("server_blocker_unchecked_budget".to_string())
-                }
+            } else if let Some(ledger) = &ledger {
+                ledger.delivery_blocker(
+                    &args.project_id,
+                    &binding.task_id,
+                    version,
+                    &direction,
+                    &input_fp,
+                    &args.purpose,
+                    o["work_id"].as_u64(),
+                )
+            } else if mcp.attempts() < u64::from(args.max_calls) && !mcp.remaining_time().is_zero()
+            {
+                let payload = blocker_payload(
+                    args,
+                    &binding.task_id,
+                    version,
+                    &direction,
+                    &input_fp,
+                    &args.purpose,
+                    o["work_id"].as_u64(),
+                );
+                mcp.check_server_blocker(&payload).await?
             } else {
-                None
+                Some("server_blocker_unchecked_budget".to_string())
             };
             rows.push(json!({
                 "work_id": o["work_id"],
@@ -2214,6 +2288,51 @@ async fn run_remote(args: &Args) -> Result<Value, String> {
             .epoch
             .filter(|e| *e > 0)
             .ok_or("--epoch (positive integer) is required for submit")?;
+        // A successful handoff releases the lease before its response can
+        // be lost. Reconcile that exact write before requiring LEASED.
+        let _state_lock = if args.allow_write {
+            if paused_marker.exists() {
+                return Ok(json!({"ok": true, "stopped": "paused", "submitted": false}));
+            }
+            Some(StateLock::acquire_with_timeout(
+                &state_path,
+                Duration::from_secs(2),
+            )?)
+        } else {
+            None
+        };
+        let mut disk_state = if args.allow_write {
+            read_state_readonly(&state_path, &scope)?
+        } else {
+            None
+        };
+        if let Some(state) = &mut disk_state {
+            if let Some(pending) = &state.pending {
+                if pending.work_id != Some(work_id) || pending.epoch.is_some_and(|e| e != epoch) {
+                    return Err("pending write belongs to another attempt; recover it first".into());
+                }
+                let handoff = pending.kind == "handoff";
+                reconcile_disk_pending(
+                    &mcp,
+                    args,
+                    &binding,
+                    state,
+                    &state_path,
+                    &ledger_path,
+                    &orders,
+                )
+                .await?;
+                if handoff {
+                    return Ok(json!({
+                        "ok": true, "read_only": false, "submitted": true, "recovered": true,
+                        "member": member, "instance_id": args.instance_id, "task_id": binding.task_id,
+                        "item": {"work_id":work_id, "epoch":epoch, "handed_off":true,
+                                 "status_after_handoff":state.handoff_readback},
+                        "calls_used_this_invocation": mcp.attempts(),
+                    }));
+                }
+            }
+        }
         let order = if let Some(found) = orders
             .iter()
             .find(|o| o["work_id"].as_u64() == Some(work_id))
@@ -2281,26 +2400,10 @@ async fn run_remote(args: &Args) -> Result<Value, String> {
             }));
         }
         require_write_content_args(args)?;
-        if paused_marker.exists() {
-            return Ok(json!({"ok": true, "stopped": "paused", "submitted": false}));
-        }
-        let _state_lock = StateLock::acquire_with_timeout(&state_path, Duration::from_secs(2))?;
-        let mut state = match read_state_readonly(&state_path, &scope)? {
+        let mut state = match disk_state {
             Some(existing) => existing,
             None => LoopState::new(scope.clone())?,
         };
-        if state.pending.is_some() {
-            let _ = reconcile_disk_pending(
-                &mcp,
-                args,
-                &binding,
-                &mut state,
-                &state_path,
-                &ledger_path,
-                &orders,
-            )
-            .await?;
-        }
         let work_events = fetch_work_events_all(&mcp, work_id, 0).await?;
         let claimed_event = work_events
             .iter()
@@ -2401,7 +2504,10 @@ async fn run_remote(args: &Args) -> Result<Value, String> {
             .as_ref()
             .map(|s| s.reopened_work_ids.clone())
             .unwrap_or_default();
-        let ledger = SharedLedger::load(&ledger_path)?;
+        let ledger = args
+            .local_ledger_only
+            .then(|| SharedLedger::load(&ledger_path))
+            .transpose()?;
         let mut planned: Option<Value> = None;
         let mut block_reason: Option<String> = None;
         let mut candidates: Vec<Value> = Vec::new();
@@ -2436,19 +2542,20 @@ async fn run_remote(args: &Args) -> Result<Value, String> {
             let input_fp = sha(
                 &json!({"task_id": binding.task_id, "node": order["node_id"], "version": version}),
             );
-            if let Some(block) = ledger.delivery_blocker(
-                &args.project_id,
-                &binding.task_id,
-                version,
-                &direction,
-                &input_fp,
-                &args.purpose,
-                order["work_id"].as_u64(),
-            ) {
-                block_reason = Some(block);
-                continue;
-            }
-            if !args.local_ledger_only {
+            if let Some(ledger) = &ledger {
+                if let Some(block) = ledger.delivery_blocker(
+                    &args.project_id,
+                    &binding.task_id,
+                    version,
+                    &direction,
+                    &input_fp,
+                    &args.purpose,
+                    order["work_id"].as_u64(),
+                ) {
+                    block_reason = Some(block);
+                    continue;
+                }
+            } else {
                 let payload = blocker_payload(
                     args,
                     &binding.task_id,
@@ -2720,9 +2827,12 @@ async fn run_remote(args: &Args) -> Result<Value, String> {
                 }
             }
         }
-        let ledger_guard = LedgerGuard::acquire(&ledger_path)?;
-        let ledger = SharedLedger::load(&ledger_path)?;
-        drop(ledger_guard);
+        let ledger = if args.local_ledger_only {
+            let _guard = LedgerGuard::acquire(&ledger_path)?;
+            Some(SharedLedger::load(&ledger_path)?)
+        } else {
+            None
+        };
         let mut chosen: Option<(Value, String, String)> = None;
         let mut block_reason: Option<String> = None;
         for order in &candidates {
@@ -2754,19 +2864,20 @@ async fn run_remote(args: &Args) -> Result<Value, String> {
             let input_fp = sha(
                 &json!({"task_id": binding.task_id, "node": order["node_id"], "version": version}),
             );
-            if let Some(block) = ledger.delivery_blocker(
-                &args.project_id,
-                &binding.task_id,
-                version,
-                &direction,
-                &input_fp,
-                &args.purpose,
-                Some(wid),
-            ) {
-                block_reason = Some(block);
-                continue;
-            }
-            if !args.local_ledger_only {
+            if let Some(ledger) = &ledger {
+                if let Some(block) = ledger.delivery_blocker(
+                    &args.project_id,
+                    &binding.task_id,
+                    version,
+                    &direction,
+                    &input_fp,
+                    &args.purpose,
+                    Some(wid),
+                ) {
+                    block_reason = Some(block);
+                    continue;
+                }
+            } else {
                 let payload = blocker_payload(
                     args,
                     &binding.task_id,
