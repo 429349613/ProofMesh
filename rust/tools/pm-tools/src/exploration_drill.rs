@@ -36,6 +36,11 @@ const TARGET_TASK: &str = "ci725_target";
 const BOUNDARY_TASK: &str = "ci725_boundary";
 const TARGET_ROOT: &str = "root_target";
 const BOUNDARY_ROOT: &str = "root_boundary";
+const PLANNER_AGENT: &str = "ci_planner";
+const AGENT_A: &str = "ci_prover_a:agent_a";
+const AGENT_B: &str = "ci_prover_b:agent_b";
+const AGENT_C: &str = "ci_prover_c:agent_c";
+const AGENT_SOLO: &str = "ci_prover_solo:agent_solo";
 
 pub struct DrillOptions {
     pub pm_host: PathBuf,
@@ -601,7 +606,7 @@ async fn run_scenario(
             json!({
                 "task_id": target,
                 "node_id": TARGET_ROOT,
-                "agent_id": "planner_ci",
+                "agent_id": PLANNER_AGENT,
                 "directions": [
                     "Direction A: inspect the synthetic target template and enumerate missing facts",
                     "Direction B: inspect the parity obstruction and state a checked next step"
@@ -628,7 +633,7 @@ async fn run_scenario(
             json!({
                 "task_id": boundary,
                 "node_id": BOUNDARY_ROOT,
-                "agent_id": "planner_ci",
+                "agent_id": PLANNER_AGENT,
                 "directions": ["Boundary direction: must remain outside target project"],
                 "available_minutes": 30
             }),
@@ -664,18 +669,18 @@ async fn run_scenario(
     );
 
     // 3. A and B claim their specified work; C is an extra competitor.
-    let claim_a = claim(a, work_a, "agent_a").await?;
+    let claim_a = claim(a, work_a, AGENT_A).await?;
     let epoch_a = claim_a["epoch"].as_u64().ok_or("claim A missing epoch")?;
-    let claim_b = claim(b, work_b, "agent_b").await?;
+    let claim_b = claim(b, work_b, AGENT_B).await?;
     let epoch_b = claim_b["epoch"].as_u64().ok_or("claim B missing epoch")?;
-    let duplicate_claim = claim(c, work_a, "agent_c");
+    let duplicate_claim = claim(c, work_a, AGENT_C);
     let duplicate_error = duplicate_claim
         .await
         .expect_err("competitor duplicate claim must fail");
     let next_for_c = c
         .call(
             "claim_next_exploration",
-            json!({"task_id": target, "agent_id": "agent_c", "model_id": MODEL_B, "harness": "ci-725-driver"}),
+            json!({"task_id": target, "agent_id": AGENT_C, "model_id": MODEL_B, "harness": "ci-725-driver"}),
         )
         .await?;
     if next_for_c["dispatched"] != false {
@@ -709,10 +714,10 @@ async fn run_scenario(
 
     // 4. Shared execution path: deterministic report from the real context,
     // observation A -> B, B paginates and cites A's event, then reply B -> A.
-    let scope_a = make_scope(&a.base, "ci_prover_a", "agent_a", target);
-    let scope_b = make_scope(&b.base, "ci_prover_b", "agent_b", target);
-    let scope_c = make_scope(&c.base, "ci_prover_c", "agent_c", target);
-    let scope_solo = make_scope(&solo.base, "ci_prover_solo", "agent_solo", target);
+    let scope_a = make_scope(&a.base, "ci_prover_a", AGENT_A, target);
+    let scope_b = make_scope(&b.base, "ci_prover_b", AGENT_B, target);
+    let scope_c = make_scope(&c.base, "ci_prover_c", AGENT_C, target);
+    let scope_solo = make_scope(&solo.base, "ci_prover_solo", AGENT_SOLO, target);
     let state_a_path = state_dir.join("state-a.json");
     let state_b_path = state_dir.join("state-b.json");
     let state_c_path = state_dir.join("state-c.json");
@@ -734,12 +739,12 @@ async fn run_scenario(
     if state_a.counters.work_items_started != 1 || state_b.counters.work_items_started != 1 {
         return Err("claim receipt counting broken".into());
     }
-    let context_a = read_context(a, work_a, "agent_a", epoch_a).await?;
-    let (report_a, evidence_a) = deterministic_report("agent_a", work_a, epoch_a, &context_a, None);
+    let context_a = read_context(a, work_a, AGENT_A, epoch_a).await?;
+    let (report_a, evidence_a) = deterministic_report(AGENT_A, work_a, epoch_a, &context_a, None);
     let obs_a = publish(
         a,
         work_a,
-        "agent_a",
+        AGENT_A,
         epoch_a,
         "observation",
         &report_a,
@@ -757,7 +762,7 @@ async fn run_scenario(
         return Err("A observation target_work mismatch".into());
     }
     let (reply_b, evidence_b) = deterministic_report(
-        "agent_b",
+        AGENT_B,
         work_b,
         epoch_b,
         &context_a,
@@ -766,7 +771,7 @@ async fn run_scenario(
     let reply_b_value = publish(
         b,
         work_b,
-        "agent_b",
+        AGENT_B,
         epoch_b,
         "observation",
         &reply_b,
@@ -802,7 +807,7 @@ async fn run_scenario(
     let cross_task = publish(
         a,
         work_a,
-        "agent_a",
+        AGENT_A,
         epoch_a,
         "observation",
         "cross-task probe must fail",
@@ -829,7 +834,7 @@ async fn run_scenario(
     let blocked = publish(
         a,
         work_a,
-        "agent_a",
+        AGENT_A,
         epoch_a,
         "blocked",
         "CI725 blocked: need a planner decision on the synthetic obstacle",
@@ -861,7 +866,7 @@ async fn run_scenario(
             "resolve_exploration",
             json!({
                 "decision_id": decision_id,
-                "agent_id": "planner_ci",
+                "agent_id": PLANNER_AGENT,
                 "resolution": "CI725 decision: continue deterministic context review; mock verifier does not prove Lean"
             }),
         )
@@ -898,7 +903,7 @@ async fn run_scenario(
     let complete_a = publish(
         a,
         work_a,
-        "agent_a",
+        AGENT_A,
         epoch_a,
         "complete",
         "CI725 complete report; lease must remain until handoff",
@@ -936,7 +941,7 @@ async fn run_scenario(
         kind: "handoff".into(),
         work_id: Some(work_a),
         task_id: Some(target.into()),
-        agent_id: "agent_a".into(),
+        agent_id: AGENT_A.into(),
         epoch: Some(epoch_a),
         request_id: format!("ci-handoff-{work_a}-{epoch_a}"),
         expected_marker: "handoff".into(),
@@ -949,7 +954,7 @@ async fn run_scenario(
     let lost_handoff = publish(
         a,
         work_a,
-        "agent_a",
+        AGENT_A,
         epoch_a,
         "handoff",
         "CI725 handoff: evidence in observation/reply/decision; next step is deterministic review",
@@ -973,7 +978,7 @@ async fn run_scenario(
                 .filter(|event| {
                     event["kind"] == "handoff"
                         && event["epoch"].as_u64() == Some(epoch_a)
-                        && event["agent"].as_str() == Some("agent_a")
+                        && event["agent"].as_str() == Some(AGENT_A)
                 })
                 .collect()
         })
@@ -1011,7 +1016,7 @@ async fn run_scenario(
     let stale_write = publish(
         a,
         work_a,
-        "agent_a",
+        AGENT_A,
         epoch_a,
         "observation",
         "stale epoch write must be rejected",
@@ -1024,7 +1029,7 @@ async fn run_scenario(
     let duplicate_handoff = publish(
         a,
         work_a,
-        "agent_a",
+        AGENT_A,
         epoch_a,
         "handoff",
         "second handoff must be rejected",
@@ -1065,7 +1070,7 @@ async fn run_scenario(
             "work A is not OPEN for C claim; candidate review would block automatic claim".into(),
         );
     }
-    let claim_c = claim(c, work_a, "agent_c").await?;
+    let claim_c = claim(c, work_a, AGENT_C).await?;
     let epoch_c = claim_c["epoch"].as_u64().ok_or("C claim missing epoch")?;
     if epoch_c <= epoch_a {
         return Err(format!(
@@ -1074,7 +1079,7 @@ async fn run_scenario(
     }
     let claim_c_event =
         record_claim(c, &mut state_c, &state_c_path, &scope_c, work_a, epoch_c).await?;
-    let context_c = read_context(c, work_a, "agent_c", epoch_c).await?;
+    let context_c = read_context(c, work_a, AGENT_C, epoch_c).await?;
     let c_events = work_events(c, work_a, 0).await?;
     let c_event_list = c_events["events"].as_array().cloned().unwrap_or_default();
     let c_results = c_events["results"].as_array().cloned().unwrap_or_default();
@@ -1088,7 +1093,7 @@ async fn run_scenario(
         return Err("C could not read all handoff context evidence".into());
     }
     let (next_step, evidence_c) = deterministic_report(
-        "agent_c",
+        AGENT_C,
         work_a,
         epoch_c,
         &context_c,
@@ -1099,7 +1104,7 @@ async fn run_scenario(
     let next_value = publish(
         c,
         work_a,
-        "agent_c",
+        AGENT_C,
         epoch_c,
         "observation",
         &next_step,
@@ -1113,7 +1118,7 @@ async fn run_scenario(
     let complete_c = publish(
         c,
         work_a,
-        "agent_c",
+        AGENT_C,
         epoch_c,
         "complete",
         "CI725 C completed deterministic next step",
@@ -1126,7 +1131,7 @@ async fn run_scenario(
     let handoff_c = publish(
         c,
         work_a,
-        "agent_c",
+        AGENT_C,
         epoch_c,
         "handoff",
         "CI725 C handoff after deterministic next step",
@@ -1194,7 +1199,7 @@ async fn run_scenario(
     let complete_b = publish(
         b,
         work_b,
-        "agent_b",
+        AGENT_B,
         epoch_b,
         "complete",
         "CI725 B completed peer review and read C next step",
@@ -1207,7 +1212,7 @@ async fn run_scenario(
     let handoff_b = publish(
         b,
         work_b,
-        "agent_b",
+        AGENT_B,
         epoch_b,
         "handoff",
         "CI725 B handoff after review",
@@ -1220,8 +1225,8 @@ async fn run_scenario(
     state_b.record_receipt(&LoopReceipt {
         work_id: work_b,
         task_id: target.into(),
-        agent_id: "agent_b".into(),
-        instance_id: "agent_b".into(),
+        agent_id: AGENT_B.into(),
+        instance_id: AGENT_B.into(),
         epoch: epoch_b,
         event_id: complete_b_id,
         result_kind: "complete".into(),
@@ -1230,8 +1235,8 @@ async fn run_scenario(
     state_b.record_receipt(&LoopReceipt {
         work_id: work_b,
         task_id: target.into(),
-        agent_id: "agent_b".into(),
-        instance_id: "agent_b".into(),
+        agent_id: AGENT_B.into(),
+        instance_id: AGENT_B.into(),
         epoch: epoch_b,
         event_id: handoff_b_id,
         result_kind: "handoff".into(),
@@ -1264,7 +1269,7 @@ async fn run_scenario(
                 "solo budget unexpectedly blocked before work {work_id}"
             ));
         }
-        let claim_solo = claim(solo, work_id, "agent_solo").await?;
+        let claim_solo = claim(solo, work_id, AGENT_SOLO).await?;
         let epoch_solo = claim_solo["epoch"]
             .as_u64()
             .ok_or("solo claim missing epoch")?;
@@ -1277,9 +1282,9 @@ async fn run_scenario(
             epoch_solo,
         )
         .await?;
-        let context_solo = read_context(solo, work_id, "agent_solo", epoch_solo).await?;
+        let context_solo = read_context(solo, work_id, AGENT_SOLO, epoch_solo).await?;
         let (report_solo, evidence_solo) = deterministic_report(
-            "agent_solo",
+            AGENT_SOLO,
             work_id,
             epoch_solo,
             &context_solo,
@@ -1288,7 +1293,7 @@ async fn run_scenario(
         let obs = publish(
             solo,
             work_id,
-            "agent_solo",
+            AGENT_SOLO,
             epoch_solo,
             "observation",
             &report_solo,
@@ -1301,7 +1306,7 @@ async fn run_scenario(
         let complete = publish(
             solo,
             work_id,
-            "agent_solo",
+            AGENT_SOLO,
             epoch_solo,
             "complete",
             "CI725 solo complete",
@@ -1314,7 +1319,7 @@ async fn run_scenario(
         let handoff = publish(
             solo,
             work_id,
-            "agent_solo",
+            AGENT_SOLO,
             epoch_solo,
             "handoff",
             "CI725 solo handoff",
@@ -1327,8 +1332,8 @@ async fn run_scenario(
         state_solo.record_receipt(&LoopReceipt {
             work_id,
             task_id: target.into(),
-            agent_id: "agent_solo".into(),
-            instance_id: "agent_solo".into(),
+            agent_id: AGENT_SOLO.into(),
+            instance_id: AGENT_SOLO.into(),
             epoch: epoch_solo,
             event_id: complete_id,
             result_kind: "complete".into(),
@@ -1337,8 +1342,8 @@ async fn run_scenario(
         state_solo.record_receipt(&LoopReceipt {
             work_id,
             task_id: target.into(),
-            agent_id: "agent_solo".into(),
-            instance_id: "agent_solo".into(),
+            agent_id: AGENT_SOLO.into(),
+            instance_id: AGENT_SOLO.into(),
             epoch: epoch_solo,
             event_id: handoff_id,
             result_kind: "handoff".into(),
@@ -1375,7 +1380,7 @@ async fn run_scenario(
         return Err(format!("unexpected active leases at end: {active_leases}"));
     }
     trace.record(
-        "agent_solo",
+        AGENT_SOLO,
         "limited_loop_exit",
         json!({
             "budget": solo_budget,
