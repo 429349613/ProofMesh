@@ -228,7 +228,10 @@ fn negated_shift_regimes_do_not_match_in_unstructured_fallback() {
         assert_eq!(hit["reason_codes"], json!(["shift_mismatch"]), "{id}");
     }
     let neg_fs_target = find_hit(1, "neg_fs");
-    assert_eq!(neg_fs_target["actual_conditions"]["shift_regime"], "unknown");
+    assert_eq!(
+        neg_fs_target["actual_conditions"]["shift_regime"],
+        "unknown"
+    );
     assert_eq!(neg_fs_target["condition_match"], false);
     assert_eq!(neg_fs_target["reason_codes"], json!(["shift_mismatch"]));
 
