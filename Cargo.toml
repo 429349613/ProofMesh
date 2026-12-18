@@ -1,0 +1,29 @@
+[workspace]
+resolver = "3"
+members = ["crates/pm-core", "crates/pm-api", "crates/pm-postgres", "crates/pm-host"]
+exclude = ["ref"]
+
+[workspace.package]
+version = "3.3.0-clean.1"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.dependencies]
+pm-core = { path = "crates/pm-core" }
+pm-api = { path = "crates/pm-api" }
+pm-postgres = { path = "crates/pm-postgres" }
+async-trait = "0.1"
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
+getrandom = "0.2"
+hex = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["arbitrary_precision"] }
+sha2 = "0.10"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres", "tls-rustls-ring-webpki"] }
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "time"] }
+tower = { version = "0.5", features = ["util"] }

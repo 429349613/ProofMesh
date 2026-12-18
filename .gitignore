@@ -1,38 +1,26 @@
-# Python
-__pycache__/
-*.py[cod]
-*$py.class
-.pytest_cache/
-.venv/
-venv/
-dist/
-build/
-*.egg-info/
-
-# Runtime state & logs
-data/
+# Local snapshots are outside the clean backend and must stay untracked.
+/ref/
+/target/
+**/*.rs.bk
+.env
+.env.*
 *.log
-
-# Goldbach Research confidentiality & credentials (NEVER commit!)
-goldbach-work/
-*goldbach-lease*
-*goldbach-claim-pending*
+*.token
+secrets/
+members.json
+data/
 *.kproof
 *.bundle.gz
 auth-v1.json
 leases-v1.json
 fleet-pass*
-secrets/
-.env
-.env.*
-
-# Lean build artifacts
+goldbach-work/
+*goldbach-lease*
+*goldbach-claim-pending*
 .lake/
 *.olean
 *.ilean
 *.trace
-
-# OS & Editors
 .DS_Store
 .vscode/
 .idea/

@@ -1,7 +1,8 @@
-# Migration fingerprints are over the original UTF-8 bytes, including newlines.
-proofmesh/schema/sql/**/*.sql text eol=lf
-rust/crates/pm-data/src/schema_bundle.json text eol=lf
-# These released fragments include significant terminal whitespace. Keep it when applying patches.
-proofmesh/schema/sql/base/tasks/04-node_edges.sql whitespace=-blank-at-eof
-proofmesh/schema/sql/base/verification/16-public_verification_jobs.sql whitespace=-blank-at-eof
-proofmesh/schema/sql/migrations/000[23567]-*.sql whitespace=-blank-at-eol,-blank-at-eof
+# Published migration fingerprints include every byte and line ending.
+crates/pm-postgres/schema/**/*.sql text eol=lf
+crates/pm-postgres/schema/base/tasks/04-node_edges.sql whitespace=-blank-at-eof
+crates/pm-postgres/schema/base/verification/16-public_verification_jobs.sql whitespace=-blank-at-eof
+crates/pm-postgres/schema/migrations/000[23567]-*.sql whitespace=-blank-at-eol,-blank-at-eof
+*.rs text eol=lf
+Cargo.toml text eol=lf
+Cargo.lock text eol=lf
