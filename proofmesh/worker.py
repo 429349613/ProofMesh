@@ -161,7 +161,10 @@ class VerifierWorker:
         if type(admission) is not bool:
             raise ValueError("admission must be boolean")
         self.admission = admission
-        validate_host_url(url, secure_for="verifier admission" if admission else None)
+        # A bearer token is sent on every Worker request, so remote plain HTTP
+        # would expose the credential even when admission is disabled.
+        secure_for = "verifier admission" if admission else ("verifier Worker" if token else None)
+        validate_host_url(url, secure_for=secure_for)
         if not 0 <= poll_wait <= 30 or not math.isfinite(heartbeat_interval) or heartbeat_interval <= 0:
             raise ValueError("invalid poll wait or heartbeat interval")
         # The Worker image is the sandbox: no image argument and no sibling docker

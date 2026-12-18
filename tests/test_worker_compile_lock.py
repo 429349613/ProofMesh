@@ -13,7 +13,7 @@ from proofmesh.worker import VerifierWorker
 
 def _make_worker(**kwargs):
     return VerifierWorker(
-        "http://host.invalid",
+        "https://host.invalid",
         token="tok",
         backend="lean",
         sandbox_external=True,
