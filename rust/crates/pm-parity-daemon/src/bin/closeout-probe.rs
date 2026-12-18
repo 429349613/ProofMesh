@@ -103,10 +103,12 @@ fn round_two(baseline: &Value, feedback: Option<&Value>, max_n: u32) -> Result<V
                 break;
             }
         }
-        let Some(next) = n.checked_add(2) else {
-            break;
-        };
-        n = next;
+    }
+    if selected.len() != 6 {
+        return Err(format!(
+            "round two needs six fresh samples within max_n={max_n}; found {}",
+            selected.len()
+        ));
     }
     let mut candidate = baseline.clone();
     candidate["id"] = json!(if feedback.is_some() {

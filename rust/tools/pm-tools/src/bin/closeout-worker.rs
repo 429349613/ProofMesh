@@ -914,6 +914,7 @@ fn report(
     epoch: u64,
     context: &Value,
     peer: Option<&str>,
+    saved_evidence: Option<&str>,
 ) -> (String, String) {
     let target = context.get("target").cloned().unwrap_or(Value::Null);
     let node = target
@@ -925,7 +926,7 @@ fn report(
         .get("status")
         .and_then(Value::as_str)
         .unwrap_or("unknown");
-    let ev = sha(context);
+    let ev = saved_evidence.map_or_else(|| sha(context), str::to_owned);
     (format!("CI725 worker {actor}\nwork_id={work_id}\nepoch={epoch}\nsource=read_exploration_context\nnode={node}\nversion={version}\nstatus={status}\ndifference=target_version_matches_order; mock_backend=no_lean_proof_claimed\nevidence_sha256={ev}\npeer_note={}", peer.unwrap_or("none")), ev)
 }
 
@@ -963,12 +964,30 @@ fn read_bounded_text_file(path: &Path, flag: &str) -> Result<String, String> {
     Ok(trimmed)
 }
 
+fn is_drill_prefixed(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    trimmed.starts_with("[DRILL — NOT A FORMAL RESEARCH ARTIFACT]")
+        || trimmed.starts_with("[DRILL]")
+}
+
+#[cfg(test)]
 fn load_submission_content(
     args: &Args,
     actor: &str,
     work_id: u64,
     epoch: u64,
     context: &Value,
+) -> Result<SubmissionContent, String> {
+    load_submission_content_with_evidence(args, actor, work_id, epoch, context, None)
+}
+
+fn load_submission_content_with_evidence(
+    args: &Args,
+    actor: &str,
+    work_id: u64,
+    epoch: u64,
+    context: &Value,
+    saved_evidence: Option<&str>,
 ) -> Result<SubmissionContent, String> {
     let summary_override = if let Some(path) = &args.summary_file {
         Some(read_bounded_text_file(path, "--summary-file")?)
@@ -1003,7 +1022,7 @@ fn load_submission_content(
         });
     }
     if args.drill {
-        let (text, evidence_sha256) = report(actor, work_id, epoch, context, None);
+        let (text, evidence_sha256) = report(actor, work_id, epoch, context, None, saved_evidence);
         let observation = format!("[DRILL — NOT A FORMAL RESEARCH ARTIFACT]\n{text}");
         let complete = summary_override.unwrap_or_else(|| {
             "[DRILL] CI725 worker complete report; lease remains until handoff".into()
@@ -1786,6 +1805,7 @@ async fn reconcile_disk_pending(
                     created_at: now(),
                 },
             )?;
+            next_state.publication = None;
             *state = next_state;
             state.save_atomic(state_path)?;
             Ok(None)
@@ -1794,6 +1814,59 @@ async fn reconcile_disk_pending(
             "unsupported pending kind {other}; pending retained and new claim refused"
         )),
     }
+}
+
+fn validate_target(context: &Value, order: &Value, claim: &LoopReceipt) -> Result<(), String> {
+    let target = &context["target"];
+    let node = order["node_id"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .ok_or("order missing node ID")?;
+    let version = order["version"].as_u64().ok_or("order missing version")?;
+    if order["work_id"] != claim.work_id
+        || order.get("task_id").is_some_and(|id| id != &claim.task_id)
+        || order
+            .get("current_version")
+            .is_some_and(|value| value != version)
+        || target["node_id"] != node
+        || target["version"] != version
+        || context
+            .get("task_id")
+            .is_some_and(|id| id != &claim.task_id)
+        || context.get("work_id").is_some_and(|id| id != claim.work_id)
+        || context.get("epoch").is_some_and(|id| id != claim.epoch)
+    {
+        return Err("target identity/version mismatch; refusing publication".into());
+    }
+    Ok(())
+}
+
+fn publication_event(
+    events: &[Value],
+    claim: &LoopReceipt,
+    kind: &str,
+    content: &str,
+    after: u64,
+) -> Result<Option<u64>, String> {
+    let expected = content.replace("\r\n", "\n");
+    let mut matches = events.iter().filter_map(|event| {
+        let id = event["event_id"].as_u64()?;
+        let actual = event["content"].as_str()?.replace("\r\n", "\n");
+        (id > after
+            && event["kind"] == kind
+            && event["work_id"] == claim.work_id
+            && event["epoch"] == claim.epoch
+            && event["agent"] == claim.agent_id
+            && actual.trim() == expected.trim())
+        .then_some(id)
+    });
+    let matched = matches.next();
+    if matches.next().is_some() {
+        return Err(format!(
+            "ambiguous {kind} publication; manual review required"
+        ));
+    }
+    Ok(matched)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1809,10 +1882,22 @@ async fn finish_claim_to_handoff(
     work_id: u64,
     epoch: u64,
     order: &Value,
-    history: &[Value],
     claim_receipt: &LoopReceipt,
     skip_handoff: bool,
 ) -> Result<Value, String> {
+    let version = order["version"].as_u64().ok_or("order missing version")?;
+    let node_id = order["node_id"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .ok_or("order missing node ID")?;
+    let direction = normalize_direction(
+        order["direction"]
+            .as_str()
+            .ok_or("order missing direction")?,
+    );
+    let direction = direction.as_str();
+    let fingerprint = sha(&json!({"task_id":binding.task_id,"node":node_id,"version":version}));
+    let input_fp = fingerprint.as_str();
     let min_reserve = if skip_handoff { 3 } else { 5 };
     if args.max_calls.saturating_sub(attempts_u32(mcp)) < min_reserve {
         return Err(format!(
@@ -1829,47 +1914,58 @@ async fn finish_claim_to_handoff(
             json!({"work_id": work_id, "agent_id": args.instance_id, "epoch": epoch, "limit": 30}),
         )
         .await?;
-    let target = &context["target"];
-    if target["version"] != version
-        || target["node_id"].as_str().is_none_or(str::is_empty)
-        || context
-            .get("task_id")
-            .is_some_and(|id| id != &binding.task_id)
-        || context.get("work_id").is_some_and(|id| id != work_id)
-        || context.get("epoch").is_some_and(|id| id != epoch)
-        || sha(&json!({"task_id":binding.task_id,"node":target["node_id"],"version":version}))
-            != input_fp
-    {
-        return Err("target identity/version mismatch; refusing publication".into());
-    }
-    let content = load_submission_content(args, member, work_id, epoch, &context)?;
+    validate_target(&context, order, claim_receipt)?;
+    let saved_evidence = state
+        .publication
+        .as_ref()
+        .filter(|p| {
+            p.work_id == work_id
+                && p.epoch == epoch
+                && p.claim_event == claim_receipt.event_id
+                && p.node_id == node_id
+                && p.version == version
+        })
+        .map(|p| p.evidence_sha256.clone());
+    let content = load_submission_content_with_evidence(
+        args,
+        member,
+        work_id,
+        epoch,
+        &context,
+        saved_evidence.as_deref(),
+    )?;
     // Reuse only the actual submitted text, even when a lease contains
     // other progress notes or a previous submission with different evidence.
     let existing_events = fetch_work_events_all(mcp, work_id, 0).await?;
-    let matching_event = |kind: &str, text: &str, after: u64| {
-        let expected = text.replace("\r\n", "\n");
-        let expected = expected.trim();
-        if content.mode == "formal"
-            && (expected.starts_with("[DRILL — NOT A FORMAL RESEARCH ARTIFACT]")
-                || expected.starts_with("[DRILL]"))
-        {
-            return None;
-        }
-        existing_events.iter().rev().find_map(|e| {
-            let id = e["event_id"].as_u64()?;
-            let actual = e["content"].as_str()?.replace("\r\n", "\n");
-            (id > after
-                && e["kind"] == kind
-                && e["epoch"].as_u64() == Some(epoch)
-                && e["agent"] == args.instance_id
-                && actual.trim() == expected)
-                .then_some(id)
-        })
+    let existing_obs = if content.mode == "formal" && is_drill_prefixed(&content.observation) {
+        None
+    } else {
+        publication_event(
+            &existing_events,
+            claim_receipt,
+            "observation",
+            &content.observation,
+            claim_receipt.event_id,
+        )?
     };
-    let existing_obs = matching_event("observation", &content.observation, claim_receipt.event_id);
+    let mut pub_journal = Publication {
+        work_id,
+        epoch,
+        claim_event: claim_receipt.event_id,
+        node_id: node_id.to_owned(),
+        version,
+        direction: direction.to_owned(),
+        purpose: args.purpose.clone(),
+        evidence_sha256: content.evidence_sha256.clone(),
+        observation_event: existing_obs,
+        complete_event: None,
+        handoff_event: None,
+    };
     let obs_id = if let Some(id) = existing_obs {
         id
     } else {
+        state.publication = Some(pub_journal.clone());
+        state.save_atomic(state_path)?;
         let obs = mcp
             .call(
                 "publish_exploration",
@@ -1882,12 +1978,27 @@ async fn finish_claim_to_handoff(
                 }),
             )
             .await?;
-        obs["event_id"].as_u64().ok_or("observation event id")?
+        let id = obs["event_id"].as_u64().ok_or("observation event id")?;
+        pub_journal.observation_event = Some(id);
+        id
     };
-    let existing_complete = matching_event("complete", &content.complete, obs_id);
+    let existing_complete = if content.mode == "formal" && is_drill_prefixed(&content.complete) {
+        None
+    } else {
+        publication_event(
+            &existing_events,
+            claim_receipt,
+            "complete",
+            &content.complete,
+            obs_id,
+        )?
+    };
+    pub_journal.complete_event = existing_complete;
     let complete_id = if let Some(id) = existing_complete {
         id
     } else {
+        state.publication = Some(pub_journal.clone());
+        state.save_atomic(state_path)?;
         let complete = mcp
             .call(
                 "publish_exploration",
@@ -1900,8 +2011,11 @@ async fn finish_claim_to_handoff(
                 }),
             )
             .await?;
-        complete["event_id"].as_u64().ok_or("complete event id")?
+        let id = complete["event_id"].as_u64().ok_or("complete event id")?;
+        pub_journal.complete_event = Some(id);
+        id
     };
+    state.publication = Some(pub_journal);
     let mut event_ids_set = BTreeSet::new();
     if claim_receipt.event_id > 0 {
         event_ids_set.insert(claim_receipt.event_id);
@@ -1942,25 +2056,27 @@ async fn finish_claim_to_handoff(
         }),
     );
 
+    // Persist the evidence before giving up the lease. If the handoff
+    // response is lost, reconciliation adds its event to this same row.
+    persist_local_delivery_cache(
+        ledger_path,
+        Delivery {
+            project_id: args.project_id.clone(),
+            task_id: binding.task_id.clone(),
+            target_version: version,
+            direction: direction.to_string(),
+            input_fingerprint: input_fp.to_string(),
+            attempt_purpose: args.purpose.clone(),
+            work_id,
+            member_id: member.to_string(),
+            instance_id: args.instance_id.clone(),
+            epoch,
+            event_ids: pre_handoff_ids,
+            status: status.clone(),
+            created_at: now(),
+        },
+    )?;
     if skip_handoff {
-        persist_local_delivery_cache(
-            ledger_path,
-            Delivery {
-                project_id: args.project_id.clone(),
-                task_id: binding.task_id.clone(),
-                target_version: version,
-                direction: direction.to_string(),
-                input_fingerprint: input_fp.to_string(),
-                attempt_purpose: args.purpose.clone(),
-                work_id,
-                member_id: member.to_string(),
-                instance_id: args.instance_id.clone(),
-                epoch,
-                event_ids: pre_handoff_ids,
-                status,
-                created_at: now(),
-            },
-        )?;
         let max_seen = existing_events
             .iter()
             .filter_map(|e| e["event_id"].as_u64())
@@ -2041,8 +2157,10 @@ async fn finish_claim_to_handoff(
         .iter()
         .find(|e| {
             e["kind"] == "handoff"
+                && e["work_id"].as_u64() == Some(work_id)
                 && e["epoch"].as_u64() == Some(epoch)
                 && e["agent"].as_str() == Some(args.instance_id.as_str())
+                && e["event_id"].as_u64().is_some_and(|id| id > before_max)
         })
         .ok_or("handoff readback missing")?;
     let handoff_event_id = handoff_event["event_id"]
@@ -2070,6 +2188,11 @@ async fn finish_claim_to_handoff(
     )?;
     advance_work_monotonic(&mut next_state, work_id)?;
     advance_event_monotonic(&mut next_state, handoff_receipt.event_id)?;
+    next_state.publication = None;
+    if let Some(pub_state) = &mut state.publication {
+        pub_state.handoff_event = Some(handoff_event_id);
+        state.save_atomic(state_path)?;
+    }
 
     // Write local ledger cache BEFORE clearing `pending` in state.json.
     event_ids_set.insert(handoff_event_id);
@@ -2165,12 +2288,6 @@ async fn run_remote(args: &Args) -> Result<Value, String> {
         }));
     }
     if args.command == "inbox" {
-        if events.len() == 100 {
-            let since = events[99]["event_id"]
-                .as_u64()
-                .ok_or("missing inbox cursor")?;
-            events.extend(fetch_events(&mcp, json!({"task_id":binding.task_id}), since).await?);
-        }
         let _guard = LedgerGuard::acquire(&ledger_path)?;
         let mut ledger = SharedLedger::load(&ledger_path)?;
         let start_since_id = ledger
@@ -2409,8 +2526,6 @@ async fn run_remote(args: &Args) -> Result<Value, String> {
         }
         let version = order["version"].as_u64().unwrap_or(0);
         let direction = normalize_direction(order["direction"].as_str().unwrap_or(""));
-        let input_fp =
-            sha(&json!({"task_id": binding.task_id, "node": order["node_id"], "version": version}));
         if !args.allow_write {
             return Ok(json!({
                 "ok": true,
@@ -2471,9 +2586,7 @@ async fn run_remote(args: &Args) -> Result<Value, String> {
             &trace,
             work_id,
             epoch,
-            version,
-            &direction,
-            &input_fp,
+            &order,
             &claim_receipt,
             args.no_handoff,
         )
@@ -2633,7 +2746,6 @@ async fn run_remote(args: &Args) -> Result<Value, String> {
         &args.instance_id,
         host_active_lease,
     )?;
-    observe_resumed_events(&mut state, &events);
     let max_items = args.max_items;
     let mut claimed = 0u32;
     let mut recovered_leases = 0usize;
@@ -2662,6 +2774,9 @@ async fn run_remote(args: &Args) -> Result<Value, String> {
     } else {
         None
     };
+    // Account for a recovered claim before the general event scan marks its
+    // event as seen. The receipt path also counts the recovered lease once.
+    observe_resumed_events(&mut state, &events);
     let active_orders: Vec<Value> = orders
         .iter()
         .filter(|order| order["status"] == "LEASED" && order["operator"] == member.as_str())
@@ -2674,7 +2789,6 @@ async fn run_remote(args: &Args) -> Result<Value, String> {
     }
     let active_order = active_orders.first().cloned();
     let mut active_receipt = pending_claim;
-    let mut history = Vec::new();
     if let Some(order) = &active_order {
         let work_id = order["work_id"]
             .as_u64()
@@ -2739,14 +2853,13 @@ async fn run_remote(args: &Args) -> Result<Value, String> {
         );
     }
     if let (Some(order), Some(claim_receipt)) = (active_order, active_receipt) {
+        let direction = normalize_direction(order["direction"].as_str().unwrap_or(""));
         let work_id = order["work_id"]
             .as_u64()
             .ok_or("active lease order missing work_id")?;
         let epoch = order["epoch"]
             .as_u64()
             .ok_or("active lease order missing epoch")?;
-        let version = order["version"].as_u64().unwrap_or(0);
-        let direction = normalize_direction(order["direction"].as_str().unwrap_or(""));
         let item = finish_claim_to_handoff(
             &mcp,
             args,
@@ -2759,7 +2872,6 @@ async fn run_remote(args: &Args) -> Result<Value, String> {
             work_id,
             epoch,
             &order,
-            &history,
             &claim_receipt,
             false,
         )
@@ -2861,7 +2973,7 @@ async fn run_remote(args: &Args) -> Result<Value, String> {
         } else {
             None
         };
-        let mut chosen: Option<(Value, String, String)> = None;
+        let mut chosen: Option<(Value, String)> = None;
         let mut block_reason: Option<String> = None;
         for order in &candidates {
             let Some(wid) = order["work_id"].as_u64() else {
@@ -2923,7 +3035,7 @@ async fn run_remote(args: &Args) -> Result<Value, String> {
             chosen = Some((order.clone(), direction));
             break;
         }
-        let Some((order, direction, input_fp)) = chosen else {
+        let Some((order, direction)) = chosen else {
             advance_event_monotonic(&mut state, max_task_event)?;
             stop_reason = block_reason.unwrap_or_else(|| "no_eligible_order".into());
             break;
@@ -2939,7 +3051,6 @@ async fn run_remote(args: &Args) -> Result<Value, String> {
             stop_reason = "time_below_claim_reserve".into();
             break;
         }
-        let version = order["version"].as_u64().unwrap_or(0);
         let pre_claim_work_events =
             fetch_work_events_all(&mcp, work_id, state.cursors.since_id).await?;
         let max_work_event = pre_claim_work_events
@@ -3048,7 +3159,6 @@ async fn run_remote(args: &Args) -> Result<Value, String> {
             work_id,
             epoch,
             &order,
-            &work_events,
             &claim_receipt,
             false,
         )
@@ -3164,10 +3274,11 @@ mod tests {
             result_kind: "claimed".into(),
             handed_off: false,
         };
-        let event = json!({"kind":"complete","work_id":1,"agent":"a","epoch":2,"event_id":4,"content":format!("<PM_UNTRUSTED_test>\n{COMPLETE}\n</PM_UNTRUSTED_test>")});
-        let lookup = |events: &[Value]| publication_event(events, &claim, "complete", COMPLETE, 3);
-        assert_eq!(lookup(std::slice::from_ref(&event)).unwrap(), 4);
-        assert!(lookup(&[]).is_err());
+        let complete = "Complete with evidence";
+        let event = json!({"kind":"complete","work_id":1,"agent":"a","epoch":2,"event_id":4,"content":complete});
+        let lookup = |events: &[Value]| publication_event(events, &claim, "complete", complete, 3);
+        assert_eq!(lookup(std::slice::from_ref(&event)).unwrap(), Some(4));
+        assert_eq!(lookup(&[]).unwrap(), None);
         assert!(lookup(&[event.clone(), event.clone()]).is_err());
         for (key, value) in [
             ("work_id", json!(2)),
@@ -3178,7 +3289,7 @@ mod tests {
         ] {
             let mut changed = event.clone();
             changed[key] = value;
-            assert!(lookup(&[changed]).is_err());
+            assert_eq!(lookup(&[changed]).unwrap(), None);
         }
         let order = json!({"work_id":1,"version":7,"node_id":"N"});
         let mut ctx = json!({"target":{"node_id":"N","version":7}});
@@ -3217,7 +3328,7 @@ mod tests {
         std::fs::write(&file, b"{").unwrap();
         assert!(aux_command(&args)
             .unwrap_err()
-            .contains("invalid result JSON"));
+            .contains("invalid JSON in --result-file"));
         assert_eq!(std::fs::read(&ledger).unwrap(), before);
         std::fs::write(file, b"{}").unwrap();
         aux_command(&args).unwrap();
@@ -3356,6 +3467,21 @@ mod tests {
         let d = load_submission_content(&drill, "m", 1, 1, &ctx).unwrap();
         assert_eq!(d.mode, "drill");
         assert!(d.observation.starts_with("[DRILL"));
+        let mut ctx2 = ctx.clone();
+        ctx2["seq"] = json!(2);
+        let d2 = load_submission_content_with_evidence(
+            &drill,
+            "m",
+            1,
+            1,
+            &ctx2,
+            Some(&d.evidence_sha256),
+        )
+        .unwrap();
+        assert_eq!(d2.observation, d.observation);
+        assert!(is_drill_prefixed("  [DRILL] note"));
+        assert!(is_drill_prefixed(&d.observation));
+        assert!(!is_drill_prefixed("formal [DRILL] note"));
 
         let tmp = tempfile::tempdir().unwrap();
         let ev = tmp.path().join("evidence.md");
