@@ -7,12 +7,22 @@ use tokio::net::TcpListener;
 async fn host(listener: TcpListener, case: &'static str) {
     let mut events = vec![];
     let mut delivery = Value::Null;
-    let mut handed_off = false;
-    for (kind, text) in [
-        ("claimed", ""),
-        ("observation", "old"),
-        ("complete", "old summary"),
-    ] {
+    let mut leased = case != "claim_429";
+    let mut fail_once = true;
+    let seed: &[(&str, &str)] = match case {
+        "claim_429" => &[],
+        "drill_then_formal" => &[
+            ("claimed", ""),
+            ("observation", "[DRILL — NOT A FORMAL RESEARCH ARTIFACT]\nold"),
+            ("complete", "[DRILL] old"),
+        ],
+        _ => &[
+            ("claimed", ""),
+            ("observation", "old"),
+            ("complete", "old summary"),
+        ],
+    };
+    for (kind, text) in seed {
         events.push(json!({"event_id":events.len()+1,"work_id":1,"kind":kind,
             "epoch":1,"agent":"m:w","content":text}));
     }
@@ -68,20 +78,59 @@ async fn host(listener: TcpListener, case: &'static str) {
                     let page:Vec<_> = events.iter().filter(|e| e["event_id"].as_u64().unwrap()>since)
                         .cloned().map(|mut e| {
                             let text = e["content"].as_str().unwrap();
-                            e["content"] = json!(format!("<PM_UNTRUSTED_a>\n{text}\n</PM_UNTRUSTED_a>"));
+                            let wire_text = if case == "crlf_reuse" {
+                                format!("{text}\r\n")
+                            } else {
+                                text.to_owned()
+                            };
+                            e["content"] = json!(format!("<PM_UNTRUSTED_a>\n{wire_text}\n</PM_UNTRUSTED_a>"));
                             e
                         }).collect();
                     json!({"events":page, "untrusted_data_delimiter":"PM_UNTRUSTED_a",
                         "orders":[{"work_id":1,"task_id":"T","node_id":"N","direction":"A","version":7,
-                        "epoch":1,"operator":"m","agent":"m:w","status":if handed_off {"OPEN"} else {"LEASED"}}]})
+                        "epoch":if leased {1} else {0},
+                        "operator":if leased {json!("m")} else {Value::Null},
+                        "agent":if leased {json!("m:w")} else {Value::Null},
+                        "status":if leased {"LEASED"} else {"OPEN"}}]})
                 }
                 "read_exploration_context" => json!({"target":{"node_id":"N","version":7}}),
+                "claim_exploration" => {
+                    if case == "claim_429" && fail_once {
+                        fail_once = false;
+                        stream
+                            .write_all(b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nConnection: close\r\nContent-Length: 4\r\n\r\nbusy")
+                            .await
+                            .unwrap();
+                        continue;
+                    }
+                    leased = true;
+                    let event = json!({"event_id":events.len()+1,"work_id":1,"epoch":1,"agent":"m:w",
+                        "kind":"claimed","content":""});
+                    events.push(event);
+                    json!({"work_id":1,"epoch":1,"status":"LEASED"})
+                }
                 "publish_exploration" => {
+                    if args["category"] == "handoff"
+                        && fail_once
+                        && matches!(case, "handoff_400" | "handoff_429" | "handoff_503")
+                    {
+                        fail_once = false;
+                        let status_line = match case {
+                            "handoff_400" => "400 Bad Request",
+                            "handoff_429" => "429 Too Many Requests\r\nRetry-After: 1",
+                            _ => "503 Service Unavailable",
+                        };
+                        let wire = format!(
+                            "HTTP/1.1 {status_line}\r\nConnection: close\r\nContent-Length: 4\r\n\r\nfail"
+                        );
+                        stream.write_all(wire.as_bytes()).await.unwrap();
+                        continue;
+                    }
                     let event = json!({"event_id":events.len()+1,"work_id":1,"epoch":1,"agent":"m:w",
                         "kind":args["category"],"content":args["content"]});
                     events.push(event.clone());
                     if event["kind"] == "handoff" {
-                        handed_off = true;
+                        leased = false;
                         if case == "disconnect" {continue;}
                     }
                     event
@@ -185,4 +234,81 @@ async fn submit_reconciles_a_lost_handoff_response_after_lease_release() {
             .unwrap();
     assert_eq!(ledger.deliveries.len(), 1);
     assert_eq!(ledger.deliveries[0].event_ids, [1, 4, 5, 6]);
+}
+
+#[tokio::test]
+async fn rejected_handoff_or_budget_exhaustion_does_not_stick_pending() {
+    for case in ["handoff_400", "handoff_429", "handoff_503"] {
+        let (tmp, url) = fixture(case).await;
+        let err = worker(tmp.path(), &url, "submit", &[]).await.unwrap_err();
+        assert!(err.contains("rejected"), "{case}: {err}");
+        let state: Value =
+            serde_json::from_slice(&std::fs::read(tmp.path().join("state.json")).unwrap()).unwrap();
+        assert!(state["pending"].is_null(), "{case}: {state}");
+        assert_ne!(state["status"], "needs_manual_review", "{case}: {state}");
+        let retry = worker(tmp.path(), &url, "submit", &[]).await.unwrap();
+        assert_eq!(retry["item"]["handed_off"], true, "{case}");
+    }
+
+    // 10 calls stop immediately before handoff after fetching pre-handoff events.
+    let (tmp, url) = fixture("normal").await;
+    let err = worker(tmp.path(), &url, "submit", &["--max-calls", "10"])
+        .await
+        .unwrap_err();
+    assert!(
+        err.contains("call_budget_exhausted_before_handoff"),
+        "{err}"
+    );
+    let state_path = tmp.path().join("state.json");
+    if state_path.exists() {
+        let state: Value = serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+        assert!(state["pending"].is_null(), "{state}");
+    }
+    let retry = worker(tmp.path(), &url, "submit", &[]).await.unwrap();
+    assert_eq!(retry["item"]["handed_off"], true);
+}
+
+#[tokio::test]
+async fn claim_429_clears_pending_and_allows_retry() {
+    let (tmp, url) = fixture("claim_429").await;
+    let err = worker(
+        tmp.path(),
+        &url,
+        "once",
+        &["--allow-write", "--evidence-file", "evidence"],
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("claim_exploration rejected"), "{err}");
+    let state: Value =
+        serde_json::from_slice(&std::fs::read(tmp.path().join("state.json")).unwrap()).unwrap();
+    assert!(state["pending"].is_null(), "{state}");
+    let retry = worker(
+        tmp.path(),
+        &url,
+        "once",
+        &["--allow-write", "--evidence-file", "evidence"],
+    )
+    .await
+    .unwrap();
+    assert_eq!(retry["ok"], true);
+}
+
+#[tokio::test]
+async fn formal_submit_skips_drill_events_and_reuses_crlf_normalized_evidence() {
+    let (tmp, url) = fixture("drill_then_formal").await;
+    let formal = worker(tmp.path(), &url, "submit", &["--no-handoff"])
+        .await
+        .unwrap();
+    assert_eq!(formal["item"]["observation_event"], 4);
+    assert_eq!(formal["item"]["complete_event"], 5);
+
+    let (tmp2, url2) = fixture("crlf_reuse").await;
+    let first = worker(tmp2.path(), &url2, "submit", &["--no-handoff"])
+        .await
+        .unwrap();
+    let second = worker(tmp2.path(), &url2, "submit", &[]).await.unwrap();
+    assert_eq!(first["item"]["observation_event"], 4);
+    assert_eq!(second["item"]["observation_event"], 4);
+    assert_eq!(second["item"]["complete_event"], 5);
 }

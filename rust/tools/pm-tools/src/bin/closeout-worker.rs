@@ -309,6 +309,7 @@ enum McpError {
     },
     Tool(String),
     Transport(String),
+    Budget(String),
     Other(String),
 }
 
@@ -324,21 +325,22 @@ impl std::fmt::Display for McpError {
             Self::Rpc { code, message } => write!(f, "JSON-RPC {code} {message}"),
             Self::Tool(msg) => write!(f, "MCP tool error: {msg}"),
             Self::Transport(msg) => write!(f, "transport: {msg}"),
-            Self::Other(msg) => f.write_str(msg),
+            Self::Budget(msg) | Self::Other(msg) => f.write_str(msg),
         }
     }
 }
 
 impl McpError {
-    /// True when the server deterministically refused the request (so a
-    /// pending `claim_exploration` record did not create a lease and may be
-    /// cleared safely instead of deadlocking the worker).
+    /// True when the request was explicitly rejected by the server (HTTP
+    /// 4xx/5xx including 408/429, JSON-RPC error, or MCP tool error) or blocked
+    /// by local budget before sending, so a pending write record may be cleared
+    /// safely instead of deadlocking the worker. `Transport` errors (dropped
+    /// connection / read failure) and `Other` (malformed 2xx body) stay
+    /// ambiguous and retain `pending` for server-event reconciliation.
     fn is_deterministic_rejection(&self) -> bool {
         match self {
-            Self::Http { status, .. } => {
-                (400..=499).contains(status) && !matches!(status, 408 | 429)
-            }
-            Self::Rpc { .. } | Self::Tool(_) => true,
+            Self::Http { status, .. } => (400..=599).contains(status),
+            Self::Rpc { .. } | Self::Tool(_) | Self::Budget(_) => true,
             Self::Transport(_) | Self::Other(_) => false,
         }
     }
@@ -519,8 +521,8 @@ impl Mcp {
     async fn post_json_idempotent(&self, path: &str, body: &Value) -> Result<Value, McpError> {
         let mut attempt = 0u32;
         loop {
-            self.guard_before_call(path).map_err(McpError::Other)?;
-            let timeout = self.request_timeout(path).map_err(McpError::Other)?;
+            self.guard_before_call(path).map_err(McpError::Budget)?;
+            let timeout = self.request_timeout(path).map_err(McpError::Budget)?;
             self.count_attempt();
             let response = self
                 .http
@@ -659,8 +661,8 @@ impl Mcp {
     async fn call_mcp(&self, tool: &str, arguments: Value) -> Result<Value, McpError> {
         let mut attempt = 0u32;
         loop {
-            self.guard_before_call(tool).map_err(McpError::Other)?;
-            let timeout = self.request_timeout(tool).map_err(McpError::Other)?;
+            self.guard_before_call(tool).map_err(McpError::Budget)?;
+            let timeout = self.request_timeout(tool).map_err(McpError::Budget)?;
             self.count_attempt();
             let id = self
                 .next_id
@@ -1847,13 +1849,22 @@ async fn finish_claim_to_handoff(
     // other progress notes or a previous submission with different evidence.
     let existing_events = fetch_work_events_all(mcp, work_id, 0).await?;
     let matching_event = |kind: &str, text: &str, after: u64| {
+        let expected = text.replace("\r\n", "\n");
+        let expected = expected.trim();
+        if content.mode == "formal"
+            && (expected.starts_with("[DRILL — NOT A FORMAL RESEARCH ARTIFACT]")
+                || expected.starts_with("[DRILL]"))
+        {
+            return None;
+        }
         existing_events.iter().rev().find_map(|e| {
             let id = e["event_id"].as_u64()?;
+            let actual = e["content"].as_str()?.replace("\r\n", "\n");
             (id > after
                 && e["kind"] == kind
                 && e["epoch"].as_u64() == Some(epoch)
                 && e["agent"] == args.instance_id
-                && e["content"] == text)
+                && actual.trim() == expected)
                 .then_some(id)
         })
     };
@@ -1982,7 +1993,10 @@ async fn finish_claim_to_handoff(
         .max()
         .unwrap_or(complete_id)
         .max(complete_id);
+    mcp.guard_before_call("handoff")?;
+    let _ = mcp.request_timeout("handoff")?;
     advance_event_monotonic(state, before_max)?;
+    let prev_status = state.status.clone();
     state.mark_pending(PendingWrite {
         kind: "handoff".into(),
         work_id: Some(work_id),
@@ -2000,8 +2014,8 @@ async fn finish_claim_to_handoff(
         "handoff_attempt",
         json!({"work_id": work_id, "epoch": epoch, "attempt": 1}),
     );
-    let _handoff = mcp
-        .call(
+    let _handoff = match mcp
+        .call_mcp(
             "publish_exploration",
             json!({
                 "work_id": work_id,
@@ -2011,7 +2025,19 @@ async fn finish_claim_to_handoff(
                 "content": content.handoff,
             }),
         )
-        .await?;
+        .await
+    {
+        Ok(handoff) => handoff,
+        Err(err) if err.is_deterministic_rejection() => {
+            state.pending = None;
+            state.status = prev_status;
+            state.save_atomic(state_path)?;
+            return Err(format!("publish_exploration rejected: {err}"));
+        }
+        Err(err) => {
+            return Err(format!("publish_exploration: {err}"));
+        }
+    };
     let readback_events = fetch_work_events_all(mcp, work_id, before_max).await?;
     let handoff_event = readback_events
         .iter()
@@ -2920,6 +2946,8 @@ async fn run_remote(args: &Args) -> Result<Value, String> {
             .max()
             .unwrap_or(0);
         let before_event_id = max_task_event.max(max_work_event);
+        mcp.guard_before_call("claim_exploration")?;
+        let _ = mcp.request_timeout("claim_exploration")?;
         // Persist a pending claim record before the write.
         let mut pending_state = state.clone();
         pending_state.mark_pending(PendingWrite {
@@ -3436,7 +3464,22 @@ mod tests {
             .call_mcp("claim_exploration", json!({"work_id": 1}))
             .await
             .unwrap_err();
-        assert!(!err_429.is_deterministic_rejection());
+        assert!(err_429.is_deterministic_rejection());
+        assert!(McpError::Http {
+            status: 408,
+            retry_after: None,
+            detail: "timeout".into(),
+        }
+        .is_deterministic_rejection());
+        assert!(McpError::Http {
+            status: 503,
+            retry_after: None,
+            detail: "unavailable".into(),
+        }
+        .is_deterministic_rejection());
+        assert!(McpError::Budget("exhausted".into()).is_deterministic_rejection());
+        assert!(!McpError::Transport("eof".into()).is_deterministic_rejection());
+        assert!(!McpError::Other("bad json".into()).is_deterministic_rejection());
         assert_eq!(claim_hits.load(std::sync::atomic::Ordering::Relaxed), 2);
 
         assert!(mcp.tools().await.is_err());
