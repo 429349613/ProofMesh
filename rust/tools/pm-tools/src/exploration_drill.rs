@@ -333,11 +333,11 @@ fn latest_event(events: &[Value]) -> u64 {
         .unwrap_or(0)
 }
 
-fn find_event<'a>(events: &'a [Value], predicate: impl Fn(&Value) -> bool) -> Option<&'a Value> {
+fn find_event(events: &[Value], predicate: impl Fn(&Value) -> bool) -> Option<&Value> {
     events.iter().find(|event| predicate(event))
 }
 
-fn order_by_id<'a>(orders: &'a [Value], work_id: u64) -> Option<&'a Value> {
+fn order_by_id(orders: &[Value], work_id: u64) -> Option<&Value> {
     orders
         .iter()
         .find(|order| order.get("work_id").and_then(Value::as_u64) == Some(work_id))
@@ -415,6 +415,7 @@ async fn claim(client: &Mcp, work_id: u64, agent_id: &str) -> DrillResult<Value>
         .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn publish(
     client: &Mcp,
     work_id: u64,
@@ -489,6 +490,7 @@ async fn read_context(
         .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_scenario(
     pm: &Mcp,
     planner: &Mcp,
@@ -1394,8 +1396,7 @@ async fn run_scenario(
 /// Launch the isolated stack and run the full scenario. Returns the concise
 /// final status line; all evidence lines were printed and optionally written.
 pub async fn run(options: DrillOptions) -> Result<String, Box<dyn Error>> {
-    let result = run_inner(options).await;
-    result.map_err(|message| -> Box<dyn Error> { message.into() })
+    run_inner(options).await
 }
 
 async fn run_inner(options: DrillOptions) -> Result<String, Box<dyn Error>> {

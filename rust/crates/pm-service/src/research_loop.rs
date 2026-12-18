@@ -740,6 +740,7 @@ impl LoopBudget {
 }
 
 impl LeaseHandle {
+    #[allow(clippy::too_many_arguments)]
     pub fn authorize_write(
         &self,
         channel: &str,
