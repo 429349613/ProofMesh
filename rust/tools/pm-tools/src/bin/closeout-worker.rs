@@ -9,7 +9,7 @@ use pm_service::research_loop::{
     LoopBudget, LoopReceipt, LoopScope, LoopState, PendingWrite, Publication, StateLock,
 };
 use pm_tools::closeout_ledger::{Delivery, LedgerGuard, SharedLedger, DELIVERED_PENDING_REVIEW};
-use reqwest::Client;
+use reqwest::{Client, Url};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -405,6 +405,26 @@ impl Mcp {
         max_minutes: u64,
         started: Instant,
     ) -> Result<Self, String> {
+        let url =
+            Url::parse(server).map_err(|_| "--server must be a valid HTTP(S) URL".to_string())?;
+        let local_http = url.host_str().is_some_and(|host| {
+            let bare = host.trim_start_matches('[').trim_end_matches(']');
+            bare.eq_ignore_ascii_case("localhost")
+                || bare
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|address| address.is_loopback())
+        });
+        if !matches!(url.scheme(), "https" | "http")
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+            || (url.scheme() == "http" && !local_http)
+        {
+            return Err(
+                "--server must use HTTPS; HTTP is permitted only for localhost or loopback".into(),
+            );
+        }
         let base = server
             .trim_end_matches('/')
             .trim_end_matches("/mcp")
@@ -3683,5 +3703,30 @@ mod tests {
 
         assert!(mcp.tools().await.is_err());
         server.abort();
+    }
+
+    #[test]
+    fn remote_http_host_is_rejected_before_bearer_request() {
+        let result = Mcp::new(
+            "http://remote.example.test",
+            "member-secret".into(),
+            16,
+            1,
+            Instant::now(),
+        );
+        assert!(
+            result.is_err(),
+            "remote HTTP must never receive a bearer token"
+        );
+        assert!(Mcp::new("http://127.0.0.1:8765", "s".into(), 16, 1, Instant::now()).is_ok());
+        assert!(Mcp::new("http://[::1]:8765", "s".into(), 16, 1, Instant::now()).is_ok());
+        assert!(Mcp::new(
+            "https://remote.example.test",
+            "s".into(),
+            16,
+            1,
+            Instant::now()
+        )
+        .is_ok());
     }
 }
