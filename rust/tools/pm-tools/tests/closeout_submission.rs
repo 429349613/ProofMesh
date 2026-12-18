@@ -13,7 +13,10 @@ async fn host(listener: TcpListener, case: &'static str) {
         "claim_429" => &[],
         "drill_then_formal" => &[
             ("claimed", ""),
-            ("observation", "[DRILL — NOT A FORMAL RESEARCH ARTIFACT]\nold"),
+            (
+                "observation",
+                "[DRILL — NOT A FORMAL RESEARCH ARTIFACT]\nold",
+            ),
             ("complete", "[DRILL] old"),
         ],
         _ => &[
