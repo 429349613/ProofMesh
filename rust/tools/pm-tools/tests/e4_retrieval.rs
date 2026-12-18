@@ -181,3 +181,66 @@ fn toolkit_all_finite_proof_statuses_negation_and_unavailable_isolation() {
         "all_finite"
     );
 }
+
+#[test]
+fn negated_shift_regimes_do_not_match_in_unstructured_fallback() {
+    let mut b = batch();
+    b["updates"] = json!([
+        {"source":"toy","state":"complete","revision":"1","entries":[
+            {"id":"neg_af","title":"synthetic unconditional pointwise theorem, not for all finite n","unconditional":true},
+            {"id":"neg_ae","title":"synthetic unconditional pointwise theorem, not for all even n","unconditional":true},
+            {"id":"neg_fs","title":"synthetic unconditional pointwise theorem, not fixed shift","unconditional":true},
+            {"id":"neg_fs_id","title":"synthetic unconditional pointwise theorem, not a fixed_shift","unconditional":true},
+            {"id":"neg_non_fs","title":"synthetic unconditional pointwise theorem, non-fixed shift","unconditional":true},
+            {"id":"neg_hold","title":"synthetic unconditional pointwise theorem, does not hold for all finite n","unconditional":true},
+            {"id":"pos_af","title":"synthetic unconditional pointwise theorem for all finite n","unconditional":true},
+            {"id":"pos_ae","title":"synthetic unconditional pointwise theorem, not fixed shift, holds for all even n","unconditional":true},
+            {"id":"pos_fs","title":"synthetic unconditional pointwise fixed shift bound","unconditional":true}
+        ]}
+    ]);
+    b["gaps"] = json!([
+        {"gap_id":"ae","query":"synthetic","sources":["toy"],
+         "target_conditions":{"shift_regime":"all_even_n","quantifier_mode":"pointwise","proof_strength":"proven_unconditional"}},
+        {"gap_id":"fs","query":"synthetic","sources":["toy"],
+         "target_conditions":{"shift_regime":"fixed_shift","quantifier_mode":"pointwise","proof_strength":"proven_unconditional"}}
+    ]);
+    let (r, _) = run(Ok(Index::default()), b);
+    let find_hit = |gap_idx: usize, id: &str| {
+        r["gaps"][gap_idx]["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|h| h["stable_ref"] == format!("toy:{id}"))
+            .unwrap()
+            .clone()
+    };
+    for id in [
+        "neg_af",
+        "neg_ae",
+        "neg_fs",
+        "neg_fs_id",
+        "neg_non_fs",
+        "neg_hold",
+    ] {
+        let hit = find_hit(0, id);
+        assert_eq!(hit["actual_conditions"]["shift_regime"], "unknown", "{id}");
+        assert_eq!(hit["condition_match"], false, "{id}");
+        assert_eq!(hit["reason_codes"], json!(["shift_mismatch"]), "{id}");
+    }
+    let neg_fs_target = find_hit(1, "neg_fs");
+    assert_eq!(neg_fs_target["actual_conditions"]["shift_regime"], "unknown");
+    assert_eq!(neg_fs_target["condition_match"], false);
+    assert_eq!(neg_fs_target["reason_codes"], json!(["shift_mismatch"]));
+
+    let pos_af = find_hit(0, "pos_af");
+    assert_eq!(pos_af["actual_conditions"]["shift_regime"], "all_finite");
+    assert_eq!(pos_af["condition_match"], true);
+
+    let pos_ae = find_hit(0, "pos_ae");
+    assert_eq!(pos_ae["actual_conditions"]["shift_regime"], "all_even_n");
+    assert_eq!(pos_ae["condition_match"], true);
+
+    let pos_fs = find_hit(1, "pos_fs");
+    assert_eq!(pos_fs["actual_conditions"]["shift_regime"], "fixed_shift");
+    assert_eq!(pos_fs["condition_match"], true);
+}

@@ -257,27 +257,100 @@ fn has_unnegated_word(words: &[&str], target: &str) -> bool {
     false
 }
 
-fn has_unnegated_phrase(words: &[&str], phrase: &[&str]) -> bool {
-    if phrase.is_empty() {
-        return false;
-    }
-    for (i, w) in words.windows(phrase.len()).enumerate() {
-        if w != phrase {
-            continue;
-        }
-        let prev1 = i.checked_sub(1).and_then(|j| words.get(j)).copied();
-        if !prev1.is_some_and(is_negator) {
+fn is_clause_negator(word: &str) -> bool {
+    matches!(
+        word,
+        "not"
+            | "no"
+            | "never"
+            | "non"
+            | "neither"
+            | "nor"
+            | "without"
+            | "excluding"
+            | "except"
+            | "fails"
+            | "fail"
+            | "cannot"
+    )
+}
+
+fn is_negation_bridge(word: &str) -> bool {
+    matches!(
+        word,
+        "a" | "an"
+            | "the"
+            | "for"
+            | "to"
+            | "of"
+            | "in"
+            | "on"
+            | "at"
+            | "by"
+            | "as"
+            | "over"
+            | "across"
+            | "only"
+            | "just"
+            | "merely"
+            | "necessarily"
+            | "always"
+            | "uniformly"
+            | "generally"
+            | "valid"
+            | "true"
+            | "hold"
+            | "holds"
+            | "holding"
+            | "apply"
+            | "applies"
+            | "applicable"
+            | "cover"
+            | "covers"
+            | "covering"
+            | "proven"
+            | "proved"
+            | "known"
+            | "established"
+            | "restricted"
+            | "limited"
+            | "any"
+            | "be"
+            | "being"
+            | "is"
+            | "are"
+    )
+}
+
+fn is_negated_in_clause(tokens: &[&str], index: usize) -> bool {
+    for &prev in tokens[..index].iter().rev() {
+        if is_clause_negator(prev) {
             return true;
+        }
+        if !is_negation_bridge(prev) {
+            return false;
         }
     }
     false
+}
+
+fn has_unnegated_phrase(clauses: &[Vec<&str>], phrase: &[&str]) -> bool {
+    if phrase.is_empty() {
+        return false;
+    }
+    clauses.iter().any(|tokens| {
+        tokens
+            .windows(phrase.len())
+            .enumerate()
+            .any(|(i, w)| w == phrase && !is_negated_in_clause(tokens, i))
+    })
 }
 
 fn push_string_values(value: &Value, out: &mut String) {
     match value {
         Value::String(s) => {
             out.push_str(s);
-            out.push(' ');
+            out.push_str("; ");
         }
         Value::Array(items) => {
             for item in items {
@@ -310,6 +383,27 @@ fn assess(e: &Value, t: &Target) -> (Value, Vec<&'static str>) {
     let idents: BTreeSet<&str> = prose
         .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
         .filter(|s| !s.is_empty())
+        .collect();
+    let raw_clauses: Vec<&str> = prose
+        .split(|c: char| matches!(c, ',' | ';' | '.' | '!' | '?' | '\n' | '\r'))
+        .collect();
+    let word_clauses: Vec<Vec<&str>> = raw_clauses
+        .iter()
+        .map(|clause| {
+            clause
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .collect();
+    let ident_clauses: Vec<Vec<&str>> = raw_clauses
+        .iter()
+        .map(|clause| {
+            clause
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
         .collect();
 
     // Structured-first shift regime detection; preserves raw applicable_shift_regimes.
@@ -347,16 +441,22 @@ fn assess(e: &Value, t: &Target) -> (Value, Vec<&'static str>) {
         } else {
             "unknown"
         }
-    } else if idents.contains("fixed_h")
-        || idents.contains("fixed_shift")
-        || has_phrase(&words_vec, &["fixed", "shift"])
+    } else if !idents.contains("not_fixed_h")
+        && !idents.contains("not_fixed_shift")
+        && !idents.contains("non_fixed_shift")
+        && (has_unnegated_phrase(&ident_clauses, &["fixed_h"])
+            || has_unnegated_phrase(&ident_clauses, &["fixed_shift"])
+            || has_unnegated_phrase(&word_clauses, &["fixed", "shift"]))
     {
         "fixed_shift"
-    } else if idents.contains("all_finite") || has_unnegated_phrase(&words_vec, &["all", "finite"])
+    } else if !idents.contains("not_all_finite")
+        && (has_unnegated_phrase(&ident_clauses, &["all_finite"])
+            || has_unnegated_phrase(&word_clauses, &["all", "finite"]))
     {
         "all_finite"
-    } else if (idents.contains("all_even_n") && !idents.contains("not_all_even_n"))
-        || has_unnegated_phrase(&words_vec, &["all", "even", "n"])
+    } else if !idents.contains("not_all_even_n")
+        && (has_unnegated_phrase(&ident_clauses, &["all_even_n"])
+            || has_unnegated_phrase(&word_clauses, &["all", "even", "n"]))
     {
         "all_even_n"
     } else {
