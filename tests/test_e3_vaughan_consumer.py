@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import importlib.util
 import json
 import os
@@ -156,16 +157,65 @@ class TestE3Receipt(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            with mock.patch.object(e3.shutil, "which", return_value="/fake/lake"):
-                receipt = e3.verify(manifest, project, runner=fake_run)
+            provider_bytes = b"-- synthetic offline provider\n"
+            provider_file = Path(tmp) / "VaughanHeathBrownKitCore.lean"
+            provider_file.write_bytes(provider_bytes)
+            offline_manifest = copy.deepcopy(manifest)
+            offline_manifest["source_sha256"] = hashlib.sha256(provider_bytes).hexdigest()
+            with (
+                mock.patch.object(e3.shutil, "which", return_value="/fake/lake"),
+                mock.patch.object(
+                    e3,
+                    "_download_source",
+                    side_effect=AssertionError("offline test must not download"),
+                ),
+            ):
+                receipt = e3.verify(
+                    offline_manifest,
+                    project,
+                    source_file=provider_file,
+                    runner=fake_run,
+                )
             serialized = json.dumps(receipt, ensure_ascii=False)
             self.assertEqual(receipt["status"], "passed")
             self.assertEqual(len(calls), 4)
             self.assertEqual(receipt["commands"][0]["argv"][0], "lake")
+            self.assertIn("-DwarningAsError=true", calls[3])
+            self.assertTrue(calls[1][calls[1].index("-R") + 1].endswith("lean"))
             self.assertNotIn(str(project), serialized)
             self.assertNotIn(str(ROOT), serialized)
             self.assertEqual(receipt["axioms"], {name: manifest["allowed_axioms"] for name in names})
             self.assertTrue(receipt["main_site_format"]["local_guard"]["accepted"])
+
+    def test_hardening_rejects_traversal_bad_module_and_unexpected_audit_output(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for bad in ("../escape", "/etc/passwd", "a/../../b", ""):
+                with self.assertRaises(e3.E3VerificationError):
+                    e3._safe_rel_path(root, bad, "test")
+        bad_manifest = copy.deepcopy(e3.load_manifest())
+        bad_manifest["module"] = "Bad;Module"
+        with self.assertRaises(e3.E3VerificationError):
+            e3.snapshot_entry(bad_manifest)
+        empty_thms = copy.deepcopy(e3.load_manifest())
+        empty_thms["consumer"]["theorems"] = []
+        with self.assertRaises(e3.E3VerificationError):
+            e3.snapshot_entry(empty_thms)
+        with self.assertRaises(e3.E3VerificationError):
+            e3.validate_axioms({}, [], ["propext"])
+        wrapped = (
+            "'_root_.A.one' depends on axioms: [\n"
+            "  propext,\n"
+            "  Classical.choice\n"
+            "]\n"
+            "A.two does not depend on any axioms\n"
+        )
+        self.assertEqual(
+            e3.parse_axiom_output(wrapped),
+            {"A.one": ["propext", "Classical.choice"], "A.two": []},
+        )
+        with self.assertRaises(e3.E3VerificationError):
+            e3.parse_axiom_output(wrapped + "warning: stray output\n")
 
 
 if __name__ == "__main__":

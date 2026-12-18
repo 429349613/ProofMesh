@@ -51,7 +51,13 @@ struct MeteredCall {
     actual_missing: bool,
 }
 impl TokenCostUsage {
-    fn plus(self, other: Self) -> Self {
+    fn checked_plus(self, other: Self) -> Option<Self> {
+        Some(Self {
+            tokens: self.tokens.checked_add(other.tokens)?,
+            cost_micros: self.cost_micros.checked_add(other.cost_micros)?,
+        })
+    }
+    fn plus_saturating(self, other: Self) -> Self {
         Self {
             tokens: self.tokens.saturating_add(other.tokens),
             cost_micros: self.cost_micros.saturating_add(other.cost_micros),
@@ -63,7 +69,11 @@ impl TokenCostUsage {
 }
 impl UsageTracker for Ledger {
     fn can_start(&self, b: &Budget, reserve: TokenCostUsage) -> bool {
-        self.records.len() < b.max_calls && self.charged.plus(reserve).fits(b)
+        self.records.len() < b.max_calls
+            && self
+                .charged
+                .checked_plus(reserve)
+                .is_some_and(|t| t.fits(b))
     }
     fn record(&mut self, usage: ModelUsageRecord, b: &Budget) -> bool {
         let charge = usage.actual_usage.or(usage.estimated_usage);
@@ -72,8 +82,19 @@ impl UsageTracker for Ledger {
             usage,
         });
         let Some(charge) = charge else { return false };
-        self.charged = self.charged.plus(charge);
-        self.charged.fits(b) && self.records.len() <= b.max_calls
+        match self.charged.checked_plus(charge) {
+            Some(next) => {
+                self.charged = next;
+                self.charged.fits(b) && self.records.len() <= b.max_calls
+            }
+            None => {
+                self.charged = TokenCostUsage {
+                    tokens: u64::MAX,
+                    cost_micros: u64::MAX,
+                };
+                false
+            }
+        }
     }
     fn summary(&self) -> UsageSummary {
         let calls = self.records.len();
@@ -81,7 +102,9 @@ impl UsageTracker for Ledger {
         UsageSummary {
             calls,
             usage_missing_calls: missing,
-            usage_completeness: if missing == calls {
+            usage_completeness: if calls == 0 {
+                "none"
+            } else if missing == calls {
                 "missing"
             } else if missing == 0 {
                 "complete"
@@ -92,12 +115,52 @@ impl UsageTracker for Ledger {
                 .records
                 .iter()
                 .filter_map(|c| c.usage.actual_usage)
-                .reduce(TokenCostUsage::plus),
+                .reduce(TokenCostUsage::plus_saturating),
             estimated_totals: self
                 .records
                 .iter()
                 .filter_map(|c| c.usage.estimated_usage)
-                .reduce(TokenCostUsage::plus),
+                .reduce(TokenCostUsage::plus_saturating),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overflow_cannot_bypass_max_budget_and_zero_calls_reports_none() {
+        let budget = Budget {
+            max_calls: 10,
+            max_tokens: u64::MAX,
+            max_cost_micros: u64::MAX,
+        };
+        let mut ledger = Ledger::default();
+        assert_eq!(ledger.summary().usage_completeness, "none");
+        let big = TokenCostUsage {
+            tokens: u64::MAX,
+            cost_micros: 1,
+        };
+        let one = TokenCostUsage {
+            tokens: 1,
+            cost_micros: 0,
+        };
+        assert!(ledger.can_start(&budget, big));
+        assert!(ledger.record(
+            ModelUsageRecord {
+                actual_usage: Some(big),
+                estimated_usage: None,
+            },
+            &budget,
+        ));
+        assert!(!ledger.can_start(&budget, one));
+        assert!(!ledger.record(
+            ModelUsageRecord {
+                actual_usage: Some(one),
+                estimated_usage: None,
+            },
+            &budget,
+        ));
     }
 }

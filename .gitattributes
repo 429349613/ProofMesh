@@ -12,3 +12,4 @@ docs/research/e3/** text eol=lf
 scripts/e3_vaughan_consumer.py text eol=lf
 tests/fixtures/e3/** text eol=lf
 tests/test_e3_vaughan_consumer.py text eol=lf
+docs/research/e4_replay.sh text eol=lf

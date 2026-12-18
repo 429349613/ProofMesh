@@ -363,29 +363,88 @@ fn e4_snapshot_contract_projects_update_retraction_and_idempotency() {
 }
 
 #[test]
-fn changed_scope_rechecks_retained_symbol_even_when_another_is_added() {
+fn e4_change_reaches_routes_pinned_before_unrelated_updates_in_oldest_first_order() {
     let fixture: Value = serde_json::from_str(include_str!(
         "../../../../contracts/e3/e4-reactivation-contract.json"
     ))
     .unwrap();
-    let mut route: ResearchRouteToolUse =
-        serde_json::from_value(fixture["routes"][0].clone()).unwrap();
-    route.declarations = vec![fixture["previous_symbols"][0].as_str().unwrap().into()];
-    let mut next = fixture["updated_snapshot"].clone();
-    let kit = &mut next["contents"]["fp-vaughan-v2"];
-    kit["symbols"] = fixture["previous_symbols"].clone();
-    kit["symbols"]
-        .as_array_mut()
-        .unwrap()
-        .push(serde_json::json!("extra_lemma"));
-    let check = |next: &Value| {
+    let v1 = &fixture["updated_snapshot"]; // fixture-rev-2
+    let mut v2 = v1.clone();
+    v2["sources"]["toolkit"]["revision"] = "fixture-rev-3".into();
+    let mut v3 = v1.clone();
+    v3["sources"]["toolkit"]["revision"] = "fixture-rev-4".into();
+    let mut replaced = fixture["previous_snapshot"].clone();
+    replaced["sources"]["toolkit"]["revision"] = "fixture-rev-5".into();
+    let mut retracted = fixture["retracted_snapshot"].clone();
+    retracted["sources"]["toolkit"]["revision"] = "fixture-rev-5".into();
+
+    for (next, kind) in [
+        (&retracted, ToolkitChangeKind::Retracted),
+        (&replaced, ToolkitChangeKind::Updated),
+    ] {
+        let direct = toolkit_changes_from_e4_snapshots(v1, next, "toolkit").unwrap();
         let events =
-            toolkit_changes_from_e4_snapshots(&fixture["previous_snapshot"], next, "toolkit")
+            toolkit_changes_from_e4_snapshot_history(&[v1, &v2, &v2, &v3], next, "toolkit")
                 .unwrap();
-        reactivation_suggestion(&events[0], std::slice::from_ref(&route)).is_some()
-    };
-    assert!(!check(&next));
-    next["contents"]["fp-vaughan-v2"]["applicable_shift_regimes"] =
-        serde_json::json!(["fixed_shift"]);
-    assert!(check(&next));
+        let revs: Vec<&str> = events.iter().map(|e| e.from_revision.as_str()).collect();
+        assert_eq!(
+            revs,
+            vec!["fixture-rev-2", "fixture-rev-3", "fixture-rev-4"]
+        );
+        assert_eq!(events[0], direct[0]);
+        assert!(events.iter().all(|e| e.change == kind));
+        let mut pinned = route("older-pin");
+        pinned.revision = "fixture-rev-2".into();
+        pinned.declarations = if kind == ToolkitChangeKind::Retracted {
+            Vec::new()
+        } else {
+            vec![FINITE_SUM_V2.into()]
+        };
+        assert!(reactivation_suggestion(&events[0], &[pinned.clone()]).is_some());
+        assert!(reactivation_suggestion(&events[2], &[pinned]).is_none());
+    }
+
+    // Do not cross a removal followed by re-addition.
+    let gap_events = toolkit_changes_from_e4_snapshot_history(
+        &[v1, &fixture["retracted_snapshot"], &v3],
+        &retracted,
+        "toolkit",
+    )
+    .unwrap();
+    assert_eq!(gap_events.len(), 1);
+    assert_eq!(gap_events[0].from_revision, "fixture-rev-4");
+}
+
+#[test]
+fn e4_rejects_sample_unavailable_bad_hash_and_merges_sharded_store_deliveries() {
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../../contracts/e3/e4-reactivation-contract.json"
+    ))
+    .unwrap();
+    let prev = &fixture["updated_snapshot"];
+    let mut sample_next = fixture["retracted_snapshot"].clone();
+    sample_next["sources"]["toolkit"]["state"] = "sample".into();
+    sample_next["sources"]["toolkit"]["sample"] = true.into();
+    assert!(toolkit_changes_from_e4_snapshots(prev, &sample_next, "toolkit").is_err());
+
+    let mut unavail_next = fixture["retracted_snapshot"].clone();
+    unavail_next["sources"]["toolkit"]["state"] = "unavailable".into();
+    assert!(toolkit_changes_from_e4_snapshots(prev, &unavail_next, "toolkit").is_err());
+
+    let mut bad_hash = fixture["retracted_snapshot"].clone();
+    bad_hash["index_sha256"] = "0".repeat(64).into();
+    assert!(toolkit_changes_from_e4_snapshots(prev, &bad_hash, "toolkit").is_err());
+
+    let mut same_rev_retract = fixture["retracted_snapshot"].clone();
+    same_rev_retract["sources"]["toolkit"]["revision"] = "fixture-rev-2".into();
+    assert!(toolkit_changes_from_e4_snapshots(prev, &same_rev_retract, "toolkit").is_err());
+
+    // Sharded delivery for the same event_id merges affected routes.
+    let mut store = ReactivationStore::default();
+    assert!(store.accept_event(&update(), &[route("route-1")]));
+    assert!(store.accept_event(&update(), &[route("route-2")]));
+    assert!(!store.accept_event(&update(), &[route("route-2")]));
+    assert_eq!(store.len(), 1);
+    let saved = store.suggestions().next().unwrap();
+    assert_eq!(saved.affected_routes.len(), 2);
 }

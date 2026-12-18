@@ -162,10 +162,35 @@ fn interrupted_runs_keep_usage() {
         let u = read(&d.p("run/usage.json"));
         assert_eq!(u["summary"]["calls"], calls);
         assert_eq!(u["summary"]["usage_missing_calls"], calls);
-        assert_eq!(u["summary"]["usage_completeness"], "missing");
+        assert_eq!(
+            u["summary"]["usage_completeness"],
+            if calls == 0 { "none" } else { "missing" }
+        );
         assert_eq!(u["summary"]["actual_totals"], Value::Null);
         if calls == 1 {
             assert_eq!(u["summary"]["estimated_totals"]["tokens"], 40)
         }
     }
+}
+
+#[test]
+fn verify_readonly_does_not_write_receipt_and_ablation_marks_seed_status() {
+    let d = Case::new();
+    d.run("run");
+    let ablation = read(&d.p("run/ablation.json"));
+    assert_eq!(ablation["shared_controls"]["deterministic_no_rng"], true);
+    assert_eq!(
+        ablation["shared_controls"]["seed_status"],
+        "provenance_label_only_deterministic_loop"
+    );
+    assert_eq!(ablation["ablation_valid"], true);
+    let ro = pm_parity_daemon::closeout_eval::verify_readonly(
+        &d.p("run"),
+        &d.p("config"),
+        &d.p("holdout"),
+        CODE,
+    )
+    .unwrap();
+    assert_eq!(ro["reverification_verdict"], "verified");
+    assert!(!d.p("run/reverification.json").exists());
 }

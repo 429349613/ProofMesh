@@ -131,6 +131,8 @@ fn execute(config: Value, holdout: Value, code: &str, cancel: Option<&Path>) -> 
     let mut ablation = artifact(json!({
         "shared_controls": {
             "seed": cfg.ablation.seed,
+            "deterministic_no_rng": true,
+            "seed_status": "provenance_label_only_deterministic_loop",
             "rounds": base_request.rounds,
             "budget": base_request.budget,
             "target_name": base_request.target_name,
@@ -184,20 +186,31 @@ fn execute(config: Value, holdout: Value, code: &str, cancel: Option<&Path>) -> 
             sets.push(candidates);
             steps.push(mode);
         }
-        ablation["same_round_count"] =
-            json!(round_counts[0] == round_counts[1] && round_counts[0] == cfg.ablation.rounds);
+        let same_rounds = round_counts.len() == 2
+            && round_counts[0] == round_counts[1]
+            && round_counts[0] == cfg.ablation.rounds;
+        ablation["same_round_count"] = json!(same_rounds);
+        ablation["ablation_valid"] = json!(same_rounds);
         ablation["candidate_sets_differ"] = json!(sets[0] != sets[1]);
+        if !same_rounds {
+            break 'run "invalid_ablation_round_mismatch";
+        }
         if let Some(reason) = interrupted() {
             break 'run reason;
         }
         match run_probe(&spec, cfg.max_n, DataSplit::Holdout, &deadline) {
             Ok(probe) => metrics["probe"] = lab_json_to_value(&probe),
+            Err(pm_parity_lab::LabError::Timeout(_)) => break 'run "timeout",
             Err(_) if deadline.expired() => break 'run "timeout",
             Err(err) => return Err(err.into()),
         }
         steps.push("holdout_probe");
         interrupted().unwrap_or("completed")
     };
+    if ablation.get("ablation_valid").is_none() {
+        ablation["same_round_count"] = json!(false);
+        ablation["ablation_valid"] = json!(false);
+    }
     let usage = artifact(json!({"ledger":ledger,"summary":ledger.summary()}));
     let input = canonical_sha256(&json!([&config, &holdout]));
     let report = artifact(
@@ -253,9 +266,26 @@ pub fn archive(
     Ok(run.manifest)
 }
 
-/// Reconstruct all artifacts from separately supplied inputs. Never accept a
-/// file list, candidate set, digest or verdict on the archive's authority.
+/// Reconstruct all artifacts from separately supplied inputs and seal
+/// `reverification.json` on the first passing run. Never accept a file list,
+/// candidate set, digest or verdict on the archive's authority.
 pub fn verify(dir: &Path, config: &Path, holdout: &Path, code: &str) -> Result<Value> {
+    verify_inner(dir, config, holdout, code, true)
+}
+
+/// Strictly read-only variant of [`verify`]: validates an archive (and any
+/// already-sealed `reverification.json`) without creating or modifying files.
+pub fn verify_readonly(dir: &Path, config: &Path, holdout: &Path, code: &str) -> Result<Value> {
+    verify_inner(dir, config, holdout, code, false)
+}
+
+fn verify_inner(
+    dir: &Path,
+    config: &Path,
+    holdout: &Path,
+    code: &str,
+    seal: bool,
+) -> Result<Value> {
     let archived = read(&dir.join(MANIFEST)).unwrap_or(Value::Null);
     let inputs = read(config).unwrap_or(Value::Null);
     let mut receipt = artifact(
@@ -335,12 +365,24 @@ pub fn verify(dir: &Path, config: &Path, holdout: &Path, code: &str) -> Result<V
     replay.manifest["files"] = hashes(&replay.files);
     let path = dir.join(RECEIPT);
     let bytes = serde_json::to_vec_pretty(&receipt)?;
-    if sealed || path.exists() {
-        if archived != replay.manifest || fs::read(path).ok() != Some(bytes) {
+    if sealed {
+        if archived != replay.manifest || fs::read(&path).ok() != Some(bytes) {
             receipt["reverification_verdict"] = json!("mismatch");
             receipt["checks"]["receipt"] = json!(false);
         }
-    } else {
+    } else if path.exists() {
+        // Recover from a crash between writing `reverification.json` and
+        // updating `archive_manifest.json` when the receipt bytes match.
+        if fs::read(&path).ok() != Some(bytes) {
+            receipt["reverification_verdict"] = json!("mismatch");
+            receipt["checks"]["receipt"] = json!(false);
+        } else if seal {
+            atomic_write(
+                &dir.join(MANIFEST),
+                &serde_json::to_vec_pretty(&replay.manifest)?,
+            )?;
+        }
+    } else if seal {
         atomic_write(&path, &bytes)?;
         atomic_write(
             &dir.join(MANIFEST),
