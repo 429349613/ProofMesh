@@ -64,6 +64,9 @@ fn read_request(listener: &TcpListener) -> (String, Value, TcpStream) {
 }
 
 fn read_post(stream: TcpStream) -> (String, Value, TcpStream) {
+    // Windows inherits nonblocking mode from the listener; restore blocking reads
+    // before relying on the socket read timeout.
+    stream.set_nonblocking(false).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();

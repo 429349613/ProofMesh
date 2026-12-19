@@ -10,8 +10,12 @@
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+#[cfg(unix)]
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(unix)]
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
 
 use pm_domain::checkpoint::{
     redact_checkpoint_text, CHECKPOINT_ENABLED_ENV, CHECKPOINT_PATH_ENV, CHECKPOINT_SLOW_MS_ENV,

@@ -624,11 +624,16 @@ fn admission_get_reports_framing_json_and_status_failures_without_replay() {
         let base = format!("http://{}", listener.local_addr().unwrap());
         thread::scope(|scope| {
             let client = scope.spawn(|| {
-                Command::new(worker_binary())
+                let mut command = Command::new(worker_binary());
+                command
                     .env_clear()
                     .env("PROOFMESH_TOKEN", "probe-token")
-                    .args(["--probe-host", "--worker-id", "fixture", "--url", &base])
-                    .output().unwrap()
+                    .args(["--probe-host", "--worker-id", "fixture", "--url", &base]);
+                #[cfg(windows)]
+                if let Some(system_root) = std::env::var_os("SystemRoot") {
+                    command.env("SystemRoot", system_root);
+                }
+                command.output().unwrap()
             });
             let (path, _, conn) = read(&listener);
             assert_eq!(path, "/api/verifiers/heartbeat");

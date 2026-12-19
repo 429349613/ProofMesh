@@ -48,3 +48,5 @@
   隔离自测。跨域受审摘要正式发布、服务端订阅/通知、正式异人审查与正式实验属于 B。
 - `closeout-probe` 的基线/平衡样本是已见校准样本（非盲测），结果均为
   `negative_finding`，只作 research_reference；不发起 Host/网络写入。
+- 自动化回归结果与仍需外部环境完成的验收项见
+  [二测后统一回归与验收状态](../POST_PILOT_REGRESSION.md)。

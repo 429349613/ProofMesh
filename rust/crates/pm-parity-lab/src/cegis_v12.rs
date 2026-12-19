@@ -166,9 +166,17 @@ pub fn rational_nullspace(rows: &[Vec<Rational>], columns: usize) -> LabResult<V
             if factor.is_zero() {
                 continue;
             }
-            for col in 0..columns {
-                let product = mul(factor, matrix[pivot_row][col])?;
-                matrix[row][col] = sub(matrix[row][col], product)?;
+            let (pivot_values, target_row) = if pivot_row < row {
+                let (before, after) = matrix.split_at_mut(row);
+                (&before[pivot_row], &mut after[0])
+            } else {
+                let (before, after) = matrix.split_at_mut(pivot_row);
+                (&after[0], &mut before[row])
+            };
+            for (entry, pivot_entry) in target_row.iter_mut().zip(pivot_values.iter()).take(columns)
+            {
+                let product = mul(factor, *pivot_entry)?;
+                *entry = sub(*entry, product)?;
             }
         }
         pivot_columns.push(column);
