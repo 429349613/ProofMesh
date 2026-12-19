@@ -101,15 +101,21 @@ jobs:
 
       - name: Run three-repo end-to-end workbench regression
         run: |
-          python3 scripts/e2e_project_workbenches.py \
-            --host rust/target/debug/pm-host \
-            --bench-725 _benches/ProofMesh-Bench-725 \
-            --bench-lean4 _benches/ProofMesh-Bench-Lean4 \
-            --database-url postgresql://proofmesh:proofmesh@127.0.0.1:5432/proofmesh \
-            --output-json "$RUNNER_TEMP/cross-repo-summary.json"
+          set -euo pipefail
+          # Each run starts with an empty database in this job's disposable PG service.
+          PGPASSWORD=proofmesh createdb -h 127.0.0.1 -U proofmesh replay
+          for db in proofmesh replay; do
+            python3 scripts/e2e_project_workbenches.py \
+              --host rust/target/debug/pm-host \
+              --bench-725 _benches/ProofMesh-Bench-725 \
+              --bench-lean4 _benches/ProofMesh-Bench-Lean4 \
+              --database-url postgresql://proofmesh:proofmesh@127.0.0.1:5432/$db \
+              --output-json "$RUNNER_TEMP/cross-repo-$db.json"
+          done
+          diff -u "$RUNNER_TEMP/cross-repo-proofmesh.json" "$RUNNER_TEMP/cross-repo-replay.json"
           {
             echo "### Cross-Repo Workbench E2E Summary (#886 P0-A)"
             echo '```json'
-            cat "$RUNNER_TEMP/cross-repo-summary.json"
+            cat "$RUNNER_TEMP/cross-repo-proofmesh.json"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
