@@ -126,6 +126,7 @@ pub struct HostConfig {
     pub worker_stale_window: Duration,
     pub job_lease_ttl: Duration,
     pub mcp_fallback_all: bool,
+    pub native_verification: bool,
     pub signature_index: Option<std::path::PathBuf>,
     pub toolkit_catalog: Option<std::path::PathBuf>,
     /// Optional server-controlled research project catalogue (#725 1B).
@@ -136,6 +137,10 @@ pub struct HostConfig {
 }
 
 impl HostConfig {
+    pub fn runs_native_verification(&self) -> bool {
+        self.background_tasks && (self.fallback_upstream.is_none() || self.native_verification)
+    }
+
     /// Reads the configuration from the process environment.
     pub fn from_env() -> Result<Self, String> {
         Self::from_lookup(|key| std::env::var(key).ok())
@@ -655,6 +660,11 @@ impl HostConfig {
                 }
             },
         };
+        let native_verification = flag(&lookup, "PROOFMESH_RUST_NATIVE_VERIFICATION");
+        if native_verification && (!background_tasks || database_url.is_none() || mcp_fallback_all)
+        {
+            return Err("PROOFMESH_RUST_NATIVE_VERIFICATION requires PostgreSQL, background tasks and native MCP dispatch".into());
+        }
         // A database deployment can authenticate member tokens and GitHub
         // sessions enrolled in PostgreSQL, so static credentials are optional
         // there. `PROOFMESH_RUST_ALLOW_UNWIRED=1` without a database has no
@@ -738,6 +748,7 @@ impl HostConfig {
             worker_stale_window: Duration::from_secs(worker_stale_secs),
             job_lease_ttl: Duration::from_secs(job_lease_ttl_secs),
             mcp_fallback_all,
+            native_verification,
             signature_index: lookup("PROOFMESH_IMPORT_SIGNATURE_INDEX")
                 .map(|v| v.trim().to_string())
                 .filter(|v| !v.is_empty())
