@@ -172,8 +172,6 @@ mod planner;
 mod proof;
 mod queue;
 mod records;
-pub mod research_closeout;
-pub mod research_closeout_ext;
 pub mod submission_identity;
 mod verifier;
 pub use account::*;
@@ -219,5 +217,3 @@ mod contribution;
 pub use contribution::*;
 mod capacity;
 pub use capacity::*;
-
-pub mod research_reuse;
