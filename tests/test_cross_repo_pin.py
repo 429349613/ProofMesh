@@ -85,3 +85,20 @@ def test_cross_repo_tamper_checks_identify_exact_step():
             expected_version="0.1.0",
         )
     assert exc.value.step == "manifest/parity-725"
+
+
+def test_single_effect_check_rejects_duplicate_submission():
+    e2e = _load_e2e_module()
+    work = {"work_id": "probe", "events": [{"event_kind": "delivery.submitted"}]}
+    e2e.check_events(work, ["delivery.submitted"])
+    work["events"] *= 2
+    with pytest.raises(e2e.CrossRepoMismatchError) as exc:
+        e2e.check_events(work, ["delivery.submitted"])
+    assert exc.value.step == "events/probe"
+
+
+def test_bench_process_is_not_given_test_db_settings(monkeypatch):
+    e2e = _load_e2e_module()
+    for key in ("PGDATABASE", "PGHOST", "DATABASE_URL", "PROOFMESH_DATABASE_URL"):
+        monkeypatch.setenv(key, "synthetic")
+        assert key not in e2e.bench_env()

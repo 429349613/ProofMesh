@@ -395,16 +395,24 @@ def concurrent_post(
     return first
 
 
+def bench_env() -> dict[str, str]:
+    """Both runners need the toolchain, not the Host or PostgreSQL environment."""
+    return {k: v for k, v in os.environ.items()
+            if not k.startswith(("PROOFMESH_", "PG")) and k != "DATABASE_URL"}
+
+
+def check_events(work: dict[str, Any], expected: list[str]) -> None:
+    actual = [event["event_kind"] for event in work["events"]]
+    if actual != expected:
+        raise CrossRepoMismatchError("events/" + work["work_id"], f"{actual} != {expected}")
+
+
 def run_bench_725_process(bench_725: Path, pin: dict[str, Any]) -> bytes:
     b725 = pin["bench_725"]
     manifest_toml = bench_725 / "rust/Cargo.toml"
     fixture = bench_725 / b725["fixture"]
     # Scrub PM database credentials and member secrets from the workbench environment.
-    env = {
-        k: v
-        for k, v in os.environ.items()
-        if not k.startswith("PROOFMESH_")
-    }
+    env = bench_env()
     cmd = [
         "cargo",
         "run",
@@ -527,11 +535,7 @@ fn main() {
 
 def run_bench_lean4_process(bench_lean4: Path, pin: dict[str, Any]) -> dict[str, Any]:
     lean_cfg = pin["bench_lean4"]
-    env = {
-        k: v
-        for k, v in os.environ.items()
-        if not k.startswith("PROOFMESH_")
-    }
+    env = bench_env()
     with tempfile.TemporaryDirectory(prefix="pm-lean4-driver-") as tmpdir:
         drv = Path(tmpdir)
         (drv / "src").mkdir()
@@ -579,6 +583,8 @@ def verify_git_pin(repo_dir: Path, expected_commit: str, label: str, allow_unpin
 
 
 def run_e2e(args: argparse.Namespace) -> dict[str, Any]:
+    if not __debug__:
+        raise RuntimeError("Cross-repo checks require Python assertions. Remove -O or PYTHONOPTIMIZE.")
     pin = load_pin(Path(args.pin_file))
     b725 = pin["bench_725"]
     blean = pin["bench_lean4"]
@@ -720,6 +726,7 @@ def run_e2e(args: argparse.Namespace) -> dict[str, Any]:
         )
         assert probe_receipt["content_sha256"] == b725["expected"]["content_sha256"]
         probe_delivery_id = probe_receipt["delivery_id"]
+        probe_path = f"/alpha/deliveries/{probe_delivery_id}"
 
         # Same request_id with 1-byte different content must 409.
         conflict_body = dict(submit_probe_body, content=report_725_text + " ")
@@ -763,6 +770,10 @@ def run_e2e(args: argparse.Namespace) -> dict[str, Any]:
         assert review_resp["reviewer_id"] == "Plan"
         print("[5/8] Probe 24x concurrent replay, conflict guard, and non-author review verified.", flush=True)
 
+        probe_work = http_call(base, secret, "Author", "GET", "/alpha/work/probe")
+        check_events(probe_work, ["work.created", "work.claimed", "delivery.submitted", "delivery.accepted"])
+        assert probe_work["status"] == "ACCEPTED" and probe_work["delivery_id"] == probe_delivery_id
+
         # Step 6: Cross-bench Lean work creation (24x concurrent) + isolation + pause parity-725.
         theorem_body = {
             "work_id": "theorem",
@@ -775,7 +786,7 @@ def run_e2e(args: argparse.Namespace) -> dict[str, Any]:
                 "samples": [1000, 1002],
                 "note": "Synthetic cross-repo reference; does not solve the analytic gap.",
             },
-            "source": {"delivery_id": probe_delivery_id, "version": 1},
+            "source": {"delivery_id": probe_delivery_id, "version": probe_receipt["version"]},
         }
         theorem_receipt = concurrent_post(
             base,
@@ -789,6 +800,7 @@ def run_e2e(args: argparse.Namespace) -> dict[str, Any]:
         assert theorem_receipt["work_id"] == "theorem"
 
         theorem_initial = http_call(base, secret, "Ada", "GET", "/alpha/work/theorem")
+        check_events(theorem_initial, ["work.created"])
         assert theorem_initial["status"] == "OPEN"
         assert theorem_initial["verification_status"] == "unverified"
         assert theorem_initial["source"]["delivery_id"] == probe_delivery_id
@@ -842,6 +854,11 @@ def run_e2e(args: argparse.Namespace) -> dict[str, Any]:
 
         # Step 7: Ada reads source delivery, verifies SHA-256, runs isolated Bench-Lean4 process, submits draft.
         fetched_source = http_call(base, secret, "Ada", "GET", f"/alpha/deliveries/{probe_delivery_id}")
+        source = theorem_initial["source"]
+        for key in ("project_id", "work_id", "delivery_id", "version", "content_sha256",
+                    "reviewer_id", "review_status", "verification_status", "evidence_level"):
+            if source[key] != fetched_source[key]:
+                raise CrossRepoMismatchError("source/" + key, "reference and delivery disagree")
         assert fetched_source["review_status"] == "accepted"
         assert fetched_source["verification_status"] == "unverified"
         assert sha256_bytes(fetched_source["content"].encode("utf-8")) == b725["expected"]["content_sha256"]
@@ -898,6 +915,8 @@ def run_e2e(args: argparse.Namespace) -> dict[str, Any]:
         draft_delivery_id = draft_receipt["delivery_id"]
 
         theorem_after = http_call(base, secret, "Ada", "GET", "/alpha/work/theorem")
+        check_events(theorem_after, ["work.created", "work.claimed", "delivery.submitted"])
+        assert theorem_after["source"] == source
         assert theorem_after["status"] == "SUBMITTED"
         assert theorem_after["verification_status"] == "unverified"
         assert theorem_after["delivery_id"] == draft_delivery_id
@@ -907,6 +926,7 @@ def run_e2e(args: argparse.Namespace) -> dict[str, Any]:
         assert fetched_draft["review_status"] == "pending"
         assert fetched_draft["verification_status"] == "unverified"
         assert fetched_draft["content_sha256"] == draft_sha
+        assert fetched_draft["content"] == draft_text
         print("[7/8] Isolated Bench-Lean4 expanded 2 sample gaps & submitted planning draft (SUBMITTED/pending/unverified).", flush=True)
 
         # Step 8: Disable projects route -> local 404 & 0 fallback hits -> re-enable & verify replay.
@@ -939,6 +959,12 @@ def run_e2e(args: argparse.Namespace) -> dict[str, Any]:
         assert restored_work["delivery_id"] == draft_delivery_id
         replayed_draft = http_call(base_on, secret, "Ada", "POST", "/alpha/work/theorem/deliveries", submit_draft_body)
         assert replayed_draft == draft_receipt
+        assert http_call(base_on, secret, "Author", "POST", "/alpha/work/probe/deliveries", submit_probe_body) == probe_receipt
+        assert http_call(base_on, secret, "Plan", "POST", "/alpha/work", theorem_body) == theorem_receipt
+        assert http_call(base_on, secret, "Ada", "GET", probe_path) == fetched_source
+        assert http_call(base_on, secret, "Ada", "GET", "/alpha/work/theorem") == theorem_after
+        restored_probe = http_call(base_on, secret, "Author", "GET", "/alpha/work/probe")
+        assert restored_probe == dict(probe_work, enabled=False)
         assert not fallback_hits, f"project requests leaked to fallback after restore: {fallback_hits}"
 
     tamper_results = run_tamper_negative_checks(pin, manifest_725_bytes, report_725_bytes)
@@ -949,6 +975,7 @@ def run_e2e(args: argparse.Namespace) -> dict[str, Any]:
         "issue": pin["issue"],
         "stage": pin["stage"],
         "pins": {
+            "proofmesh": subprocess.check_output(["git", "-C", str(ROOT), "rev-parse", "HEAD"], text=True).strip(),
             "bench_725": pin_725_sha,
             "bench_lean4": pin_lean_sha,
             "manifest_725_sha256": sha256_bytes(manifest_725_bytes),
@@ -981,6 +1008,8 @@ def run_e2e(args: argparse.Namespace) -> dict[str, Any]:
             "pause_725_blocks_new_work": True,
             "route_disable_404_zero_fallback": True,
             "route_restore_replay_consistent": True,
+            "unique_event_history": True,
+            "source_fields_match_delivery": True,
             **tamper_results,
         },
     }
