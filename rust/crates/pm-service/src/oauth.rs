@@ -39,12 +39,16 @@ pub struct OAuthManager {
 }
 impl Default for OAuthManager {
     fn default() -> Self {
-        Self::with_repository(Arc::new(pm_data::MockOAuthRepository::new()))
+        Self::with_repository(Arc::new(pm_data::UnwiredOAuthRepository))
     }
 }
 impl OAuthManager {
     pub fn new() -> Self {
         Self::default()
+    }
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn in_memory() -> Self {
+        Self::with_repository(Arc::new(pm_data::MockOAuthRepository::new()))
     }
     pub fn with_repository(repo: Arc<dyn OAuthRepository>) -> Self {
         Self { repo }
@@ -325,7 +329,7 @@ mod tests {
 
     #[tokio::test]
     async fn mock_pkce_resource_and_rotation() {
-        let manager = OAuthManager::new();
+        let manager = OAuthManager::in_memory();
         let redirect = "https://example.org/callback";
         let id = manager
             .register("test".into(), vec![redirect.into()], 0.)
