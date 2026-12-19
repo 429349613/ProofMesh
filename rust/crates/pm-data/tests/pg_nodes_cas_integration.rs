@@ -2506,3 +2506,129 @@ async fn check_member_fence(pool: &PgPoolHandle, repo: &PgRepositories, now: f64
         matches!(repo.claim_next_node(&next).await,Err(DataError::Conflict(msg)) if msg=="member removed")
     );
 }
+
+#[tokio::test]
+async fn native_verification_survives_restart_and_fences_stale_proofs() {
+    let Some(dsn) = test_dsn() else { return };
+    let schema = format!(
+        "pm_native_{}",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_micros()
+    );
+    let config = PgPoolConfig::new(&dsn).with_schema(&schema);
+    bootstrap::migrate(&config).await;
+    let pool = PgPoolHandle::connect(&config).await.unwrap();
+    let repo = PgRepositories::new(pool.clone()).with_native_verification(true);
+    sqlx::query(
+        "INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend)
+        VALUES ('native','Demo','True','[]','lean')",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    for (node, operation, status) in [
+        ("draft", "verify_draft", "DONE"),
+        ("proof", "submit_proof", "DONE"),
+        ("stale", "submit_proof", "FAILED"),
+        ("unchecked", "submit_proof", "FAILED"),
+    ] {
+        sqlx::query(
+            "INSERT INTO nodes(task_id,node_id,status,statement,imports)
+            VALUES ('native',$1,'OPEN','True','[]')",
+        )
+        .bind(node)
+        .execute(pool.pool())
+        .await
+        .unwrap();
+        let lease = repo
+            .claim_node(&ClaimNodeRequest {
+                node_id: node.into(),
+                agent_id: "ada:1".into(),
+                member_key: "ada".into(),
+                lease_ttl_seconds: 600.,
+                initial_activity_ttl_seconds: 300.,
+                now: 100.,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let req = EnqueueVerificationJobRequest {
+            operation: operation.into(),
+            node_id: node.into(),
+            agent_id: "ada:1".into(),
+            member_id: "ada".into(),
+            authenticated_member: Some("ada".into()),
+            instance_session: None,
+            caller_role: Some("prover".into()),
+            lease_epoch: Some(lease.lease_epoch),
+            submission_id: Some("sub_native".into()),
+            explicit_submission: true,
+            request_digest: "native_test".into(),
+            request_json: r#"{"proof_body":"by trivial","helpers":""}"#.into(),
+            lease_ttl_seconds: 600.,
+            now: 101.,
+        };
+        let job = repo.enqueue_verification_job(&req).await.unwrap();
+        assert_eq!(job.status, "RUNNING");
+        assert_eq!(
+            repo.enqueue_verification_job(&req).await.unwrap().job_id,
+            job.job_id
+        );
+        assert!(!repo.settle_native_verification(102.).await.unwrap());
+        let report = serde_json::json!({"ok":true,"compiler_checked":node!="unchecked","guard_ok":true,"backend":"lean"});
+        let (tier, source, target): (String, String, String) = sqlx::query_as(
+            "UPDATE verification_jobs SET status='DONE',result_json=$2
+            WHERE node_id=$1 RETURNING trust_tier,source,COALESCE(audit_target,'')",
+        )
+        .bind(node)
+        .bind(report.to_string())
+        .fetch_one(pool.pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            tier,
+            if node == "draft" {
+                "DRAFT"
+            } else {
+                "AUTHORITATIVE"
+            }
+        );
+        assert!(source.contains("theorem goal"));
+        if node == "draft" {
+            assert!(target.is_empty());
+        } else {
+            assert_eq!(target, format!("ProofMesh.Node_{node}.goal"));
+        }
+        if node == "stale" {
+            sqlx::query("UPDATE nodes SET lease_epoch=lease_epoch+1 WHERE node_id=$1")
+                .bind(node)
+                .execute(pool.pool())
+                .await
+                .unwrap();
+        }
+        let restarted = PgRepositories::new(pool.clone());
+        assert!(restarted.settle_native_verification(103.).await.unwrap());
+        assert!(!restarted.settle_native_verification(104.).await.unwrap());
+        let public = repo
+            .get_verification_job(&job.job_id, 105.)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(public.status, status);
+        let actual: String = sqlx::query_scalar("SELECT status FROM nodes WHERE node_id=$1")
+            .bind(node)
+            .fetch_one(pool.pool())
+            .await
+            .unwrap();
+        assert_eq!(
+            actual,
+            if node == "proof" {
+                "VERIFIED"
+            } else {
+                "LEASED"
+            }
+        );
+    }
+}

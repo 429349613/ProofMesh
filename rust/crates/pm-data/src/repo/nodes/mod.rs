@@ -24,6 +24,7 @@
 mod claim;
 mod decomposition;
 mod overview;
+mod runner;
 mod verification;
 
 #[cfg(any(test, feature = "test-utils"))]
