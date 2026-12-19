@@ -1677,8 +1677,8 @@ pub(crate) fn load_mcp_config(config: &HostConfig) -> Result<McpConfig, String> 
         mcp.toolkit_catalog = Arc::new(ToolkitCatalog::from_path(path)?);
     }
     // Only advertise native decomposition when the PG repository dispatches
-    // authoritative L1 checks. Mixed deployments retain the upstream contract.
-    let native_glue = config.background_tasks && config.fallback_upstream.is_none();
+    // authoritative L1 checks. Mixed deployments can opt into the runner.
+    let native_glue = config.runs_native_verification();
     let glue_tools = ["submit_skeleton", "submit_refinement"];
     let extra = if native_glue { &glue_tools[..] } else { &[] };
     mcp.routing = McpRoutingPolicy::new(

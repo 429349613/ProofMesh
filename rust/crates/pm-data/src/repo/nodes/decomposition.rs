@@ -46,7 +46,7 @@ pub(super) async fn commit_decomposition(
     let mut request = req.clone();
     loop {
         let (job_id, epoch, version) = match attempt(repo, &request).await? {
-            Attempt::Committed(outcome) => return Ok(outcome),
+            Attempt::Committed(outcome) => return Ok(*outcome),
             Attempt::Pending {
                 job_id,
                 epoch,
@@ -79,7 +79,7 @@ pub(super) async fn commit_decomposition(
 }
 
 enum Attempt {
-    Committed(CommitDecompositionOutcome),
+    Committed(Box<CommitDecompositionOutcome>),
     Pending {
         job_id: String,
         epoch: i32,
@@ -158,7 +158,7 @@ async fn attempt(
                 .map_err(|e| DataError::Decode(format!("corrupt decomp receipt: {e}")))?;
             replayed.replayed = true;
             tx.commit().await?;
-            return Ok(Attempt::Committed(replayed));
+            return Ok(Attempt::Committed(Box::new(replayed)));
         }
     }
 
@@ -585,7 +585,7 @@ async fn attempt(
             checkpoint_json = %ev.to_json_line()
         );
     }
-    Ok(Attempt::Committed(outcome))
+    Ok(Attempt::Committed(Box::new(outcome)))
 }
 
 /// Called under the parent lock. Concurrent requests reuse an existing

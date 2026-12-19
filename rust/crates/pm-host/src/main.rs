@@ -660,6 +660,14 @@ mod tests {
                 assert_eq!(config.routing.route(name), expected);
             }
         }
+        host.native_verification = true;
+        assert_eq!(
+            load_mcp_config(&host)
+                .unwrap()
+                .routing
+                .route("submit_refinement"),
+            McpToolRoute::NativeRust
+        );
     }
 
     #[test]
