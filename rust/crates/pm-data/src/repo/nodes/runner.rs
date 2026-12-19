@@ -39,7 +39,7 @@ pub(super) async fn obligation(
 ) -> Result<Obligation, DataError> {
     let row = sqlx::query(
         "SELECT n.statement,n.task_id,n.imports,n.depends_on,t.allowed_imports,
-        t.shared_prelude,t.trusted_module_versions,t.backend,t.status
+        t.shared_prelude,t.trusted_module_versions,t.overlay_pins,t.backend,t.status
         FROM nodes n JOIN tasks t USING(task_id) WHERE n.node_id=$1",
     )
     .bind(node)
@@ -70,14 +70,27 @@ pub(super) async fn obligation(
     imports.dedup();
     let pins: Value = serde_json::from_str(row.try_get("trusted_module_versions")?)
         .map_err(|e| DataError::Decode(e.to_string()))?;
-    let mut required = Vec::new();
+    let overlays: Value = serde_json::from_str(row.try_get("overlay_pins")?)
+        .map_err(|e| DataError::Decode(e.to_string()))?;
+    let mut required = std::collections::BTreeSet::new();
     let mut source = String::new();
     for module in &imports {
-        if let Some(pin) = pins.get(module).and_then(Value::as_str) {
-            required.push(format!("{module}@{pin}"));
-        }
         source.push_str(&format!("import {module}\n"));
+        if overlays.get(module).is_some() {
+            return Err(DataError::Unavailable(
+                "pinned overlays require the compatibility runner".into(),
+            ));
+        }
+        if let Some(item) = pins["modules"].get(module) {
+            let pin = item["build_sha256"]
+                .as_str()
+                .ok_or_else(|| DataError::Conflict(format!("missing build pin for {module}")))?;
+            required.insert(format!("{module}@{pin}"));
+        } else if let Some(pin) = pins.get(module).and_then(Value::as_str) {
+            required.insert(format!("{module}@{pin}"));
+        }
     }
+    let required = required.into_iter().collect();
     let prelude: &str = row.try_get("shared_prelude")?;
     if !prelude.is_empty() {
         source.push_str(&format!(
@@ -160,10 +173,10 @@ pub(super) async fn queue(
         .any(|name| name == "Mathlib" || name.starts_with("Mathlib."));
     Ok(sqlx::query_scalar("INSERT INTO verification_jobs(
         job_id,kind,backend,status,source,expected_signature,audit_target,allowed_imports,
-        requires_mathlib,required_imports,trust_tier,preferred_member_id,created_at,task_id,node_id,
+        requires_mathlib,required_imports,required_modules,trust_tier,preferred_member_id,created_at,task_id,node_id,
         submission_operation,submission_member_id,submission_agent_id,submission_lease_epoch,
         submission_id,submission_request_digest,expires_at,allow_sorry)
-        VALUES('native_' || gen_random_uuid()::text,'L1','lean','QUEUED',$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$9+1800,$18)
+        VALUES('native_' || gen_random_uuid()::text,'L1','lean','QUEUED',$1,$2,$3,$4,$5,$6,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$9+1800,$18)
         RETURNING job_id")
         .bind(&job.source)
         .bind(&job.signature)

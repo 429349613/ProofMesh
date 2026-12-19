@@ -1749,9 +1749,7 @@ pub(crate) async fn build_with_github(
             let channel = queue_channel_for_schema(config.pg_schema.as_deref());
             let repositories = PgRepositories::new(pool.clone())
                 .with_notify_channel(channel.clone())
-                .with_native_verification(
-                    config.background_tasks && config.fallback_upstream.is_none(),
-                );
+                .with_native_verification(config.runs_native_verification());
             verify_startup_schema_migrations(repositories.clone()).await?;
             let system = PgSystemRepository::new(pool.clone(), runtime_info(config));
             let tokens = token_config(config);

@@ -296,6 +296,7 @@ mod tests {
             worker_stale_window: Duration::from_secs(90),
             job_lease_ttl: Duration::from_secs(60),
             mcp_fallback_all: false,
+            native_verification: false,
             signature_index: None,
             toolkit_catalog: None,
             research_projects_file: None,
