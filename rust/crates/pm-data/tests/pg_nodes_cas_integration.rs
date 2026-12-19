@@ -755,7 +755,7 @@ async fn postgres_phase3_nodes_cas_and_chaos_contract() {
     assert!(skel_replay.replayed);
 
     // 9. Concurrent parent/shared-child decomposition chaos (8 workers overlapping shared nodes,
-    //    ZERO AB-BA deadlocks) + recursive CTE DAG cycle rejection.
+    //    ZERO AB-BA deadlocks) + DAG cycle rejection.
     sqlx::query(
         "INSERT INTO tasks(task_id, module_name, frozen_statement, imports, backend, status, \
          priority, dispatch_enabled)
@@ -2561,6 +2561,196 @@ async fn native_verification_survives_restart_and_fences_stale_proofs() {
     }
 }
 
+fn graph_request(parent: &str, deps: &[&str]) -> CommitDecompositionRequest {
+    CommitDecompositionRequest {
+        operation: "submit_refinement".into(),
+        parent_node_id: parent.into(),
+        agent_id: "ada:1".into(),
+        member_key: "ada".into(),
+        lease_epoch: Some(1),
+        submission_id: Some(format!("split_{parent}")),
+        request_digest: Some(format!("digest_{parent}")),
+        glue_proof: format!("by exact {parent}_1"),
+        children: (1..=2)
+            .map(|i| ChildNodeSpec {
+                node_id: format!("{parent}_{i}"),
+                statement: "True".into(),
+                difficulty: "normal".into(),
+                depends_on: if i == 1 {
+                    deps.iter().map(|s| s.to_string()).collect()
+                } else {
+                    vec![]
+                },
+                ..Default::default()
+            })
+            .collect(),
+        now: 101.,
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn decomposition_graph_checks_all_live_edges_before_dispatch_and_commit() {
+    let Some(dsn) = test_dsn() else { return };
+    let (pool, repo, schema) = native_queue(&dsn).await;
+    sqlx::query(
+        "INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend)
+        VALUES ('other','Other','True','[]','lean')",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        r#"INSERT INTO nodes(task_id,node_id,statement,imports,status,parent_node_id,depends_on)
+        VALUES ('native','root','True','[]','OPEN',NULL,'[]'),
+               ('native','x','True','[]','DECOMPOSED',NULL,'[]'),
+               ('native','y','True','[]','DECOMPOSED',NULL,'[]'),
+               ('native','z','True','[]','OPEN','y','["root"]'),
+               ('native','old','True','[]','PRUNED',NULL,'[]'),
+               ('other','foreign_node','True','[]','OPEN',NULL,'[]'),
+               ('native','base','True','[]','OPEN',NULL,'[]')"#,
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO node_edges(task_id,parent_id,child_id)
+        VALUES ('native','x','y'), ('native','base','old')",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    repo.claim_node(&ClaimNodeRequest {
+        node_id: "root".into(),
+        agent_id: "ada:1".into(),
+        member_key: "ada".into(),
+        now: 100.,
+        lease_ttl_seconds: 600.,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    // x -> y (shared) -> z (ordinary child) -> root (dependency).
+    for dep in ["root_1", "root", "x", "old", "missing", "foreign_node"] {
+        let request = graph_request("root", &[dep]);
+        let result = repo.commit_decomposition(&request).await;
+        assert!(
+            matches!(result, Err(DataError::Conflict(_))),
+            "{dep}: {result:?}"
+        );
+    }
+    let mut siblings = graph_request("root", &["root_2"]);
+    siblings.children[1].depends_on = vec!["root_1".into()];
+    assert!(matches!(
+        repo.commit_decomposition(&siblings).await,
+        Err(DataError::Conflict(_))
+    ));
+    let mut shared = graph_request("root", &[]);
+    shared.shared_child_ids.push("x".into());
+    assert!(matches!(
+        repo.commit_decomposition(&shared).await,
+        Err(DataError::Conflict(_))
+    ));
+    let unchanged: (String, i64, i64, i64) = sqlx::query_as(
+        "SELECT status,(SELECT count(*) FROM verification_jobs),
+          (SELECT count(*) FROM nodes WHERE parent_node_id='root'),
+          (SELECT count(*) FROM submission_receipts) FROM nodes WHERE node_id='root'",
+    )
+    .fetch_one(pool.pool())
+    .await
+    .unwrap();
+    assert_eq!(unchanged, ("LEASED".into(), 0, 0, 0));
+
+    // While glue is pending, a new edge makes the proposed split cyclic.
+    let request = graph_request("root", &["root_2", "base", "root_2"]);
+    let channel = queue_channel_for_schema(Some(&schema));
+    let mut listener = PgQueueNotifier::connect(&pool, &channel, Duration::from_secs(4))
+        .await
+        .unwrap();
+    let change = async {
+        let event = listener.wait_for_event().await.unwrap().unwrap();
+        let id = event.payload.strip_prefix("verification_queued:").unwrap();
+        sqlx::query(r#"UPDATE nodes SET depends_on='["root"]' WHERE node_id='base'"#)
+            .execute(pool.pool())
+            .await
+            .unwrap();
+        sqlx::query("UPDATE verification_jobs SET status='DONE' WHERE job_id=$1")
+            .bind(id)
+            .execute(pool.pool())
+            .await
+            .unwrap();
+    };
+    let (result, ()) = tokio::join!(repo.commit_decomposition(&request), change);
+    assert!(matches!(result, Err(DataError::Conflict(msg)) if msg.contains("cycle")));
+
+    // Exercise the same write transaction with an already verified caller.
+    sqlx::query("UPDATE nodes SET depends_on='[]' WHERE node_id='base'")
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    let verified = PgRepositories::new(pool.clone());
+    let outcome = verified.commit_decomposition(&request).await.unwrap();
+    assert_eq!(outcome.status, "DECOMPOSED");
+    let deps: String = sqlx::query_scalar("SELECT depends_on FROM nodes WHERE node_id='root_1'")
+        .fetch_one(pool.pool())
+        .await
+        .unwrap();
+    assert_eq!(deps, r#"["root_2","base"]"#);
+    assert!(
+        verified
+            .commit_decomposition(&request)
+            .await
+            .unwrap()
+            .replayed
+    );
+    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        .execute(pool.pool())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn decomposition_graph_serializes_disjoint_parent_dependency_writes() {
+    let Some(dsn) = test_dsn() else { return };
+    let (pool, _, schema) = native_queue(&dsn).await;
+    let repo = PgRepositories::new(pool.clone());
+    // Independent node lock sets (a,u) and (b,v). Either split is valid
+    // alone, but together they would add a -> a_1 -> u -> b -> b_1 -> v -> a.
+    sqlx::query(
+        r#"INSERT INTO nodes(task_id,node_id,statement,imports,status,claimed_by,
+            lease_epoch,lease_expires_at,depends_on)
+        VALUES ('native','a','True','[]','LEASED','ada:1',1,600.,'[]'),
+               ('native','b','True','[]','LEASED','ada:1',1,600.,'[]'),
+               ('native','u','True','[]','OPEN',NULL,0,NULL,'["b"]'),
+               ('native','v','True','[]','OPEN',NULL,0,NULL,'["a"]')"#,
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    let a = graph_request("a", &["u"]);
+    let b = graph_request("b", &["v"]);
+    let (left, right) = tokio::join!(repo.commit_decomposition(&a), repo.commit_decomposition(&b));
+    match (left, right) {
+        (Ok(_), Err(DataError::Conflict(message))) | (Err(DataError::Conflict(message)), Ok(_)) => {
+            assert!(message.contains("cycle"))
+        }
+        other => panic!("expected exactly one commit and one cycle conflict: {other:?}"),
+    }
+    let counts: (i64, i64) = sqlx::query_as(
+        "SELECT count(*), (SELECT count(*) FROM submission_receipts)
+         FROM nodes WHERE parent_node_id IS NOT NULL",
+    )
+    .fetch_one(pool.pool())
+    .await
+    .unwrap();
+    assert_eq!(counts, (2, 1));
+    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        .execute(pool.pool())
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn native_glue_waits_for_authoritative_worker_and_rechecks_lease() {
     let Some(dsn) = test_dsn() else { return };
@@ -2854,6 +3044,20 @@ async fn enqueue_native_proof(
     .execute(pool.pool())
     .await
     .unwrap();
+    if node == "inherited" {
+        sqlx::query(
+            r#"INSERT INTO nodes(task_id,node_id,status,statement,imports)
+            VALUES ('native','dep','VERIFIED','True','["Main","Mathlib","Main"]')"#,
+        )
+        .execute(pool.pool())
+        .await
+        .unwrap();
+        sqlx::query(r#"UPDATE nodes SET depends_on='["dep"]' WHERE node_id=$1"#)
+            .bind(node)
+            .execute(pool.pool())
+            .await
+            .unwrap();
+    }
     let lease = repo
         .claim_node(&ClaimNodeRequest {
             node_id: node.into(),
@@ -3007,6 +3211,14 @@ async fn native_required_imports_route_by_name_and_exact_build() {
             vec![pin.as_str()],
         ),
         (
+            "inherited",
+            vec![],
+            "mixed",
+            vec!["none", "math", "build", "wrong"],
+            vec![pin.as_str(), "Mathlib"],
+            vec![pin.as_str()],
+        ),
+        (
             "strict",
             vec!["Mathlib.X"],
             "pinned_math",
@@ -3016,6 +3228,16 @@ async fn native_required_imports_route_by_name_and_exact_build() {
         ),
     ] {
         enqueue_native_proof(&pool, &repo, node, &imports).await;
+        if node == "inherited" {
+            let source: String =
+                sqlx::query_scalar("SELECT source FROM verification_jobs WHERE node_id=$1")
+                    .bind(node)
+                    .fetch_one(pool.pool())
+                    .await
+                    .unwrap();
+            assert!(source.starts_with("import Main\nimport Mathlib\nsection"));
+            assert!(source.contains("theorem goal (dep : (True))"));
+        }
         for id in misses {
             assert!(
                 repo.claim_verification_job(&claim(id))
@@ -3034,6 +3256,194 @@ async fn native_required_imports_route_by_name_and_exact_build() {
         assert_eq!(job.required_imports, required);
         assert_eq!(job.required_modules, builds);
         assert!(!job.allowed_imports.iter().any(|name| name == "Unused"));
+    }
+    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        .execute(pool.pool())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn native_glue_replays_real_queue_completion() {
+    let Some(dsn) = test_dsn() else { return };
+    for case in ["refine", "quorum", "implicit", "changed", "legacy"] {
+        check_glue_completion(&dsn, case).await;
+    }
+}
+
+async fn check_glue_completion(dsn: &str, case: &str) {
+    let schema = format!(
+        "pm_native_glue_{}",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_micros()
+    );
+    let config = PgPoolConfig::new(dsn).with_schema(&schema);
+    bootstrap::migrate(&config).await;
+    let pool = PgPoolHandle::connect(&config).await.unwrap();
+    let channel = queue_channel_for_schema(Some(&schema));
+    let repo = PgRepositories::new(pool.clone())
+        .with_native_verification(true)
+        .with_notify_channel(channel.clone());
+    sqlx::query(
+        "INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend)
+        VALUES ('glue','Demo','True','[]','lean')",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    let node = "refine";
+    sqlx::query(
+        "INSERT INTO nodes(task_id,node_id,status,statement,imports)
+            VALUES ('glue',$1,'OPEN','True','[]')",
+    )
+    .bind(node)
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    let lease = repo
+        .claim_node(&ClaimNodeRequest {
+            node_id: node.into(),
+            agent_id: "ada:1".into(),
+            member_key: "ada".into(),
+            lease_ttl_seconds: 600.,
+            initial_activity_ttl_seconds: 300.,
+            now: 100.,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let request = CommitDecompositionRequest {
+        operation: "submit_refinement".into(),
+        parent_node_id: node.into(),
+        agent_id: "ada:1".into(),
+        member_key: "ada".into(),
+        lease_epoch: Some(lease.lease_epoch),
+        submission_id: (case != "implicit").then(|| "sub_glue".into()),
+        request_digest: (case != "implicit").then(|| "test_glue".into()),
+        glue_proof: format!("by exact {node}_1"),
+        children: (1..=2)
+            .map(|i| ChildNodeSpec {
+                node_id: format!("{node}_{i}"),
+                statement: "True".into(),
+                difficulty: "normal".into(),
+                ..Default::default()
+            })
+            .collect(),
+        now: 101.,
+        ..Default::default()
+    };
+    let mut listener = PgQueueNotifier::connect(&pool, &channel, Duration::from_secs(4))
+        .await
+        .unwrap();
+    let worker = async {
+        // The transaction must be visible as soon as the worker is woken.
+        let event = listener
+            .wait_for_event()
+            .await
+            .unwrap()
+            .expect("glue wakeup");
+        let job = event.payload.strip_prefix("verification_queued:").unwrap();
+        let queued: String = sqlx::query_scalar("SELECT job_id FROM verification_jobs
+                WHERE node_id=$1 AND trust_tier='AUTHORITATIVE' AND kind='L1' AND allow_sorry=0
+                AND audit_target IS NOT NULL AND expected_signature IS NOT NULL AND status='QUEUED'")
+                .bind(node).fetch_one(pool.pool()).await.unwrap();
+        assert_eq!(job, queued);
+        if case == "legacy" {
+            sqlx::query("UPDATE verification_jobs SET source_sha256=NULL WHERE job_id=$1")
+                .bind(job)
+                .execute(pool.pool())
+                .await
+                .unwrap();
+        }
+        if case == "changed" {
+            // Same target and signature, different generated source.
+            sqlx::query("UPDATE tasks SET shared_prelude='def extra := 0' WHERE task_id='glue'")
+                .execute(pool.pool())
+                .await
+                .unwrap();
+        }
+        // Only Lean compilation is simulated. The worker uses the actual queue API.
+        let receipt =
+            serde_json::json!({"ok":true,"compiler_checked":true,"guard_ok":true,"backend":"lean"});
+        let voters = if case == "quorum" {
+            sqlx::query("UPDATE verification_jobs SET required_replicas=2 WHERE job_id=$1")
+                .bind(job)
+                .execute(pool.pool())
+                .await
+                .unwrap();
+            2
+        } else {
+            1
+        };
+        for worker in ["ada", "bob"].iter().copied().take(voters) {
+            sqlx::query("INSERT INTO verifier_workers(worker_id,trusted,member_id,backend,max_concurrency,capabilities,last_heartbeat_at) VALUES($1,1,$1,'lean',4,'{}',100.)")
+            .bind(worker).execute(pool.pool()).await.unwrap();
+            let j = repo
+                .claim_verification_job(&ClaimVerificationJobRequest {
+                    caller_trusted: true,
+                    worker_id: worker.into(),
+                    worker_member_id: Some(worker.into()),
+                    backend: "lean".into(),
+                    kinds: vec!["L1".into()],
+                    lease_ttl_seconds: 60.,
+                    now: 102.,
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(j.job_id, job);
+            repo.complete_verification_job(&CompleteVerificationJobRequest {
+                job_id: j.job_id,
+                worker_id: worker.into(),
+                lease_epoch: j.lease_epoch,
+                terminal_status: VerificationTerminalStatus::Done,
+                result_json: Some(receipt.to_string()),
+                completion_digest: None,
+                execution_class: None,
+                retryable: None,
+                counts_toward_job_outcome: Some(true),
+                now: 103.,
+            })
+            .await
+            .unwrap();
+        }
+        let db: (String, i32) =
+            sqlx::query_as("SELECT status,length(source) FROM verification_jobs")
+                .fetch_one(pool.pool())
+                .await
+                .unwrap();
+        assert_eq!(db, ("DONE".into(), 0));
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::join!(repo.commit_decomposition(&request), worker)
+    })
+    .await
+    .unwrap();
+    let jobs: i64 = sqlx::query_scalar("SELECT count(*) FROM verification_jobs")
+        .fetch_one(pool.pool())
+        .await
+        .unwrap();
+    assert_eq!(jobs, 1);
+    if matches!(case, "changed" | "legacy") {
+        assert!(matches!(result,Err(DataError::Conflict(msg)) if msg.contains("inputs changed")));
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM nodes")
+            .fetch_one(pool.pool())
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
+    } else {
+        let committed = result.unwrap();
+        assert_eq!(committed.status, "DECOMPOSED");
+        assert_eq!(committed.children.len(), 2);
+        if case != "implicit" {
+            let replay = repo.commit_decomposition(&request).await.unwrap();
+            assert!(replay.replayed);
+            assert_eq!(committed.children, replay.children);
+        }
     }
     sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
         .execute(pool.pool())
