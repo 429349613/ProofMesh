@@ -145,8 +145,8 @@ async fn report_tick_posts_pending_and_respects_the_switch() {
     setting(&pool, "internal_score_ledger", json!({"enabled": true})).await;
     for (uid, login, member) in [(101i64, "alice", "m-a"), (102, "bob", "m-b")] {
         sqlx::query(
-            "INSERT INTO github_members(github_id, login, member_id, roles, joined_at, legacy_blocked) \
-             VALUES($1,$2,$3,'[]',0,0)",
+            "INSERT INTO github_members(github_id, login, member_id, roles, joined_at) \
+             VALUES($1,$2,$3,'[]',0)",
         )
         .bind(uid)
         .bind(login)
@@ -414,8 +414,8 @@ async fn report_tick_freezes_the_request_body_across_retries() {
     setting(&pool, "internal_score_ledger", json!({"enabled": true})).await;
     for (uid, login, member) in [(101i64, "alice", "m-a"), (102, "bob", "m-b")] {
         sqlx::query(
-            "INSERT INTO github_members(github_id, login, member_id, roles, joined_at, legacy_blocked) \
-             VALUES($1,$2,$3,'[]',0,0)",
+            "INSERT INTO github_members(github_id, login, member_id, roles, joined_at) \
+             VALUES($1,$2,$3,'[]',0)",
         )
         .bind(uid)
         .bind(login)
@@ -543,8 +543,8 @@ async fn report_tick_persists_by_desk_and_receipt_key() {
     setting(&pool, "internal_score_ledger", json!({"enabled": true})).await;
     for (uid, login, member) in [(101i64, "alice", "m-a"), (102, "bob", "m-b")] {
         sqlx::query(
-            "INSERT INTO github_members(github_id, login, member_id, roles, joined_at, legacy_blocked) \
-             VALUES($1,$2,$3,'[]',0,0)",
+            "INSERT INTO github_members(github_id, login, member_id, roles, joined_at) \
+             VALUES($1,$2,$3,'[]',0)",
         )
         .bind(uid)
         .bind(login)

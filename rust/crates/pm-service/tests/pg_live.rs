@@ -846,10 +846,6 @@ async fn storage_errors_preserve_domain_categories() {
             Err(DomainError::Internal(_))
         ));
 
-        sqlx::query("INSERT INTO github_policy (singleton, legacy_deadline) VALUES (1, 200.)")
-            .execute(pool.pool())
-            .await
-            .unwrap();
         sqlx::query(
             "INSERT INTO github_members (github_id, login, member_id, roles, joined_at) \
              VALUES (1, 'ada', 'Ada', 'not-json', 1.)",
@@ -857,8 +853,16 @@ async fn storage_errors_preserve_domain_categories() {
         .execute(pool.pool())
         .await
         .unwrap();
+        sqlx::query(
+            "INSERT INTO github_sessions (session_hash, github_id, login, expires_at) \
+             VALUES ($1, 1, 'ada', 200.)",
+        )
+        .bind(hash("pm_web_corrupt"))
+        .execute(pool.pool())
+        .await
+        .unwrap();
         assert!(matches!(
-            resolve(&registry.auth, "member-key").await,
+            resolve(&registry.auth, "pm_web_corrupt").await,
             Err(DomainError::Internal(_))
         ));
     })
