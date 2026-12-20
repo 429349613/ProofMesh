@@ -3,6 +3,8 @@
 > 所有步骤都是配置 / SQL，不需要改代码。按顺序执行。占位符用 `<...>` 标注。
 > 三个开关默认全关；不开任何开关时整条链路静默，不会写任何数据。
 
+> **Cutover-2B 状态（#1017，#1034 起）**：`pm-host` 不再运行 `proofmesh.report` 上报循环、接受状态轮询与保底积分摄入（`ingest_floor_credits`）。下文 §1 的 `goldbach_report_enabled` 与 §2 的 `proofmesh_receiver_url`、`proofmesh_report_signer_uid` 在主仓已无运行时读取方（`pm_data::goldbach_report` 的读取函数暂留至 Slice 2），设置后不会触发任何外发。对外上报改由独立 Goldbach 适配器按其自身环境变量执行，见 [ProofMesh-Adapter-Goldbach 停服切换与回滚操作单](https://github.com/ProofMesh-org/ProofMesh-Adapter-Goldbach/blob/dev/docs/CUTOVER_AND_ROLLBACK.md)。据该操作单，主仓目前没有供适配器回写 `internal_score_events` 的公开接口，因此 §6 中的本地 `problem_pass` / `reversal` 账本行在补齐该契约前不会由适配器写回主仓。
+
 ## 0. 前置条件
 
 - ProofMesh 侧已合入 #736/#742/#743/#746（或等价的 dev）。
@@ -44,11 +46,13 @@ INSERT INTO runtime_settings(name,value,version) VALUES('proofmesh_report_signer
 
 ```
 PROOFMESH_REPORT_SECRET=<与主站一致的共享密钥>
+PROOFMESH_REPORT_SIGNER_UID=<github-uid>
 PROOFMESH_RUST_GOLDBACH_STATE_DIR=<绝对路径，含各任务 checkout 与租约标记>
-PROOFMESH_RUST_GOLDBACH_ACCEPT_INTERVAL_SECS=<60..86400>
 PROOFMESH_RUST_GOLDBACH_CLI=<绝对路径，官方 status CLI>
 GOLDBACH_SITE=https://<main-site>
 ```
+
+以上为适配器 `src/config.rs`（`dev` 分支）读取的部分键，完整清单以适配器操作单为准。适配器从环境变量 `PROOFMESH_REPORT_SIGNER_UID` 读取签名身份，不读取 §2 的 `runtime_settings` 行；它也不读取已退役的 `PROOFMESH_RUST_GOLDBACH_ACCEPT_INTERVAL_SECS`，守护进程轮询间隔由 `PROOFMESH_ADAPTER_DAEMON_INTERVAL_SECS` 控制。
 
 上述参数仅用于独立 Goldbach 适配器；`pm-host` 只保留通用的 `internal_score_events` 账本与只读配置，切流前须确认 `ProofMesh-Adapter-Goldbach#6/#7` 已完成保底积分摄入与上报验收。
 
@@ -79,3 +83,4 @@ psql "<owner-dsn>" -v schema=<schema> -v runtime=<runtime-role> -v owner=<owner-
 - 回滚：主站 `reverse --desk <desk> --submission-id <id>` 追加负数行；本地追加 `reversal` 行。
 - 排查：查 `runtime_settings` 中 `goldbach_points:batch:`、`problem_pass_staging`、
   `goldbach_auto_import_state`；日志 target 为 `proofmesh.report` / `goldbach.sync`。
+- Cutover-2B 之后上述本地账本行与 `proofmesh.report` 日志不再由 `pm-host` 产生，验证与排查改在独立适配器侧进行（见文首说明）。
