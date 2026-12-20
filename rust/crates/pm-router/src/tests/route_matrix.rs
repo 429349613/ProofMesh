@@ -608,7 +608,11 @@ async fn retired_oauth21_and_cutover_1e_routes_are_not_mounted() {
         post_json("/api/invites/redeem", None, json!({})),
         request_with_token("/api/admin/invites", "admin"),
         post_json("/api/admin/invites", Some("admin"), json!({})),
-        post_json("/api/admin/github/promote-verifier", Some("admin"), json!({})),
+        post_json(
+            "/api/admin/github/promote-verifier",
+            Some("admin"),
+            json!({}),
+        ),
         post_json("/auth/github/device/start", None, json!({})),
         post_json("/auth/github/device/poll", None, json!({})),
         post_json("/auth/github/device/activate", None, json!({})),

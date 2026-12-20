@@ -324,7 +324,11 @@ async fn check(mut config: HostConfig, fixture: PgPoolConfig) {
         201,
     )
     .await;
-    expect(post("/api/admin/github", json!({})).bearer_auth(&pat_secret), 403).await;
+    expect(
+        post("/api/admin/github", json!({})).bearer_auth(&pat_secret),
+        403,
+    )
+    .await;
 
     // 6. Revoking PAT immediately invalidates MCP, agents, and attached prover sessions.
     let revoked = expect(
@@ -379,7 +383,11 @@ async fn check(mut config: HostConfig, fixture: PgPoolConfig) {
         200,
     )
     .await;
-    let promoted = expect(post("/auth/github/account", json!({})).bearer_auth(&web), 200).await;
+    let promoted = expect(
+        post("/auth/github/account", json!({})).bearer_auth(&web),
+        200,
+    )
+    .await;
     assert_eq!(promoted["tier"], "maintainer");
     assert_eq!(promoted["roles"], json!(["planner"]));
 

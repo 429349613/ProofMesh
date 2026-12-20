@@ -221,7 +221,10 @@ impl CanonicalRole {
     pub fn tier_for_roles(roles: &[String]) -> Self {
         if roles.iter().any(|r| r == "admin") {
             Self::Admin
-        } else if roles.iter().any(|r| matches!(r.as_str(), "planner" | "maintainer")) {
+        } else if roles
+            .iter()
+            .any(|r| matches!(r.as_str(), "planner" | "maintainer"))
+        {
             Self::Maintainer
         } else {
             Self::Member

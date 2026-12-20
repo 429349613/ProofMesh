@@ -386,7 +386,11 @@ async fn check_auto_provision_edge_cases(pool: &PgPoolHandle, repo: &PgRepositor
             .unwrap();
     assert_eq!(
         demoted,
-        ("new-handle".into(), "Demoted".into(), r#"["prover"]"#.into())
+        (
+            "new-handle".into(),
+            "Demoted".into(),
+            r#"["prover"]"#.into()
+        )
     );
 }
 

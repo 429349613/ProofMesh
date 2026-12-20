@@ -756,6 +756,6 @@ pub(crate) fn load_mcp_config(config: &HostConfig) -> Result<McpConfig, String> 
 }
 
 mod runtime;
+pub use runtime::build_host_runtime;
 #[cfg(test)]
 pub use runtime::{build_host_router, build_host_router_with_github};
-pub use runtime::build_host_runtime;

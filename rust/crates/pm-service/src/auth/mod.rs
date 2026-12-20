@@ -319,7 +319,11 @@ impl<R: AuthRepository> AuthService<R> {
             ctx.member_id.as_ref() == Some(&slot.member_id)
                 && (ctx.planner() || ctx.roles.contains("prover"))
         };
-        let web_ok = self.web(&parent, now).await?.as_ref().is_some_and(participant);
+        let web_ok = self
+            .web(&parent, now)
+            .await?
+            .as_ref()
+            .is_some_and(participant);
         if !web_ok
             && !self
                 .static_identity(&parent)?

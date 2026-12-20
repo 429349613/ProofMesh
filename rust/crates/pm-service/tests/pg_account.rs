@@ -215,10 +215,7 @@ async fn prover_instances_lifecycle_matches_instances_py() {
     assert_eq!(snap2.agents.len(), 2);
 
     // Attach slot 1
-    let attached = svc
-        .attach("Ada", "issuer_hash_1", 1, 102.0)
-        .await
-        .unwrap();
+    let attached = svc.attach("Ada", "issuer_hash_1", 1, 102.0).await.unwrap();
     assert!(attached.token.starts_with(PROVER_SESSION_PREFIX));
 
     // Double attach while online -> Conflict

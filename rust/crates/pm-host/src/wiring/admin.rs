@@ -150,7 +150,12 @@ pub(crate) async fn assemble_admin_overview<R, S>(
     online_window_seconds: f64,
 ) -> Result<Value, DomainError>
 where
-    R: AccountAdminRepository + ClusterRepository + RuntimeSettingsRepository + Send + Sync + 'static,
+    R: AccountAdminRepository
+        + ClusterRepository
+        + RuntimeSettingsRepository
+        + Send
+        + Sync
+        + 'static,
     S: pm_data::SystemRepository + Send + Sync + 'static,
 {
     let planner_perm = deps.operator_settings.planner_permission().await?;
